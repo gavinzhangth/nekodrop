@@ -39,8 +39,8 @@ $WifiChips = @{
   # Intel cards cards.h knows but cannot run: no firmware upstream.
   '8086:2720' = @('intel-fw', 'Intel QnJ')
   '8086:2726' = @('intel-fw', 'Intel SnJ')
-  '8086:2729' = @('intel-fw', 'Intel Ma (Meteor Lake CNVi)')
-  '8086:7E40' = @('intel-fw', 'Intel Ma (Meteor Lake CNVi)')
+  '8086:2729' = @('intel-ma', 'Intel Ma (Meteor Lake CNVi)')
+  '8086:7E40' = @('intel-ma', 'Intel Ma (Meteor Lake CNVi)')
   # Intel Wi-Fi 7 (Linux iwlwifi's Bz/Gl/Sc device IDs): no upstream driver.
   '8086:272B' = @('intel-be', 'Intel BE200 (Wi-Fi 7)')
   '8086:A840' = @('intel-be', 'Intel BE201/BE211 (Wi-Fi 7, CNVi)')
@@ -98,6 +98,7 @@ $WifiKinds = @{
   'supported'     = @('supported by nekodrop', '')
   'supported-mtk' = @('supported by nekodrop (on-demand AirDrop, built-in MT7902 backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers.')
   'supported-rtl' = @('supported by nekodrop (on-demand AirDrop, built-in RTL8852CE backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers.')
+  'intel-ma'      = @('not supported: Meteor Lake radio bring-up is pending', 'B0/GF firmware is available from linux-firmware. PCI revision alone cannot identify the required image.')
   'intel-fw'      = @('not supported: its firmware is not shipped upstream', 'nekodrop runs the Intel cards whose firmware ForbiddenItlwm ships (API 68); this one has none there.')
   'intel-be'      = @('not supported: Intel Wi-Fi 7, no upstream driver', 'ForbiddenItlwm, which nekodrop ports, has no driver for Wi-Fi 7 cards yet.')
   'intel-other'   = @('not supported: an Intel device ID nekodrop does not know', 'Please post this report in an issue: if upstream ships firmware for this card, its ID can be added.')
@@ -304,7 +305,7 @@ if ($SelfTest) {
   $all = @(Select-WirelessDevices ($manyPnp | Select-Object -First 3) @())
   if ($all.Count -ne 3 -or $all[-1].InstanceId -notmatch '^USB\\') { $fail += 'the USB adapter is not listed after the PCIe cards' }
   $msg = Format-UnsupportedCardMessage $all
-  foreach ($want in 'USB\VID_0BDA&PID_8812', 'not supported: USB adapter', 'MediaTek MT7922 (AMD RZ616)', 'not supported: MediaTek', 'Intel Ma (Meteor Lake CNVi)', 'firmware is not shipped upstream') {
+  foreach ($want in 'USB\VID_0BDA&PID_8812', 'not supported: USB adapter', 'MediaTek MT7922 (AMD RZ616)', 'not supported: MediaTek', 'Intel Ma (Meteor Lake CNVi)', 'Meteor Lake radio bring-up is pending') {
     if (-not $msg.Contains($want)) { $fail += "message lacks '$want'" }
   }
   if ($msg.Contains('00E04C000001')) { $fail += 'message shows the USB serial number' }

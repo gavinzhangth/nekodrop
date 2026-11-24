@@ -48,9 +48,30 @@ inline uint16_t family_device(const std::string &name) {
   return 0;
 }
 
-/* `hw_rev` as iwx keeps it: CSR_HW_REV with the step moved to bits 2-3. */
-inline CardInfo select(uint16_t device, uint32_t hw_rev, uint32_t rf_id) {
+constexpr uint32_t legacy_hw_rev(uint32_t raw) { return (raw & 0xfff0) | ((raw & 3) << 2); }
+
+/* Use the physical PCI ID and raw CSR_HW_REV. MA needs all four step bits.
+ * A model selected by hand only supplies legacy transport defaults. */
+inline CardInfo select(uint16_t device, uint32_t raw_rev, uint32_t rf_id, uint16_t manual_device = 0) {
   CardInfo c;
+  if (device == 0x7E40 || device == 0x2729) {
+    c.name = "Intel Ma (Meteor Lake CNVi)";
+    c.ax210 = true;
+    if (mac_type(raw_rev) != 0x44) {
+      c.why = "Meteor Lake PCI ID with missing or unexpected MAC type";
+    } else if ((raw_rev & 0xf) != 1) {
+      c.why = "Meteor Lake MAC step " + std::to_string(raw_rev & 0xf) + ": no validated firmware profile";
+    } else if (rf_type(rf_id) != 0x10d || rf_cdb(rf_id)) {
+      c.why = "Meteor Lake B0: offline firmware profile requires a GF radio without CDB";
+    } else {
+      c.firmware = "iwlwifi-ma-b0-gf-a0-89.ucode";
+      c.pnvm = "iwlwifi-ma-b0-gf-a0.pnvm";
+      c.why = "Meteor Lake B0/GF: " + c.firmware + " is for offline validation; radio bring-up is disabled";
+    }
+    return c;
+  }
+  if (manual_device) device = manual_device;
+  const uint32_t hw_rev = legacy_hw_rev(raw_rev);
   /* Transport parameters (itlwm's iwl_*_trans_cfg, by PCI device ID). */
   switch (device) {
   case 0x02F0: case 0x06F0: /* iwl_qu_trans_cfg */
@@ -61,7 +82,7 @@ inline CardInfo select(uint16_t device, uint32_t hw_rev, uint32_t rf_id) {
     c.xtal_latency = 12000; c.ltr_delay = kLtr2500; c.low_latency_xtal = true; break;
   case 0x2723: /* iwl_ax200_trans_cfg: discrete */
     c.integrated = false; break;
-  case 0x2725: /* iwl_ma_trans_cfg: the discrete AX210 (Linux and OpenBSD alike) */
+  case 0x2725: /* Ty: the discrete AX210 */
     c.ax210 = true; c.integrated = false; break;
   case 0x7AF0: case 0x7F70: /* iwl_so_trans_cfg */
     c.ax210 = true; c.xtal_latency = 500; c.ltr_delay = kLtr200; break;
@@ -72,7 +93,6 @@ inline CardInfo select(uint16_t device, uint32_t hw_rev, uint32_t rf_id) {
     c.imr = true; break;
   case 0x2720: c.why = "Intel QnJ (8086:2720): its firmware (QuQnj, API 48) is not shipped upstream"; return c;
   case 0x2726: c.why = "Intel SnJ (8086:2726): its firmware (SoSnj, API 63) is not shipped upstream"; return c;
-  case 0x2729: case 0x7E40: c.why = "Intel Ma (Meteor Lake CNVi): its firmware (ma, API 63) is not shipped upstream"; return c;
   default: c.why = "not an Intel Wi-Fi 6/6E card nekodrop knows"; return c;
   }
 

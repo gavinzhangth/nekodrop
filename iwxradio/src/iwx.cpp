@@ -189,12 +189,11 @@ bool IwxDevice::identify(std::string &error) {
     return false;
   }
   /* 8000 family and later: the step is in bits 0-1; keep the old layout. */
-  _hw_rev = (_hw_rev_raw & 0xfff0) | (IWX_CSR_HW_REV_STEP(_hw_rev_raw << 2) << 2);
+  _hw_rev = cards::legacy_hw_rev(_hw_rev_raw);
   _hw_rf_id = rd(IWX_CSR_HW_RF_ID);
   /* The card's family, transport parameters and firmware (iwx_attach's
    * iwx_devices / iwl_dev_info_table walk, cards.h). */
-  const uint16_t device = _opt.family_device ? _opt.family_device : static_cast<uint16_t>(_proxy.device());
-  _card = cards::select(device, _hw_rev, _hw_rf_id);
+  _card = cards::select(static_cast<uint16_t>(_proxy.device()), _hw_rev_raw, _hw_rf_id, _opt.family_device);
   _log("card " + hex(_proxy.vendor()) + ":" + hex(_proxy.device()) + " subsystem " +
        hex(_proxy.subsystem()) + ", hw_rev " + hex(_hw_rev_raw) + " rf_id " + hex(_hw_rf_id) +
        (_opt.family_device ? ", run as " + hex(_opt.family_device) + " (model chosen in settings)" : ""));

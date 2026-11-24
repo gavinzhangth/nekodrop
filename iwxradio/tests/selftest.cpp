@@ -55,19 +55,19 @@ int main(int argc, char **argv) {
   EXPECT_SIZE(iwx_context_info_gen3, 104);   /* IPC_CONTEXT_INFO_S */
   EXPECT_SIZE(iwx_alive_resp_v5, 0x74 + 12); /* v4 + sku_id */
 
-  /* Card selection (cards.h), with register values as iwx keeps them. */
+  /* Card selection (cards.h), with raw CSR values. */
   struct CardCase { uint16_t dev; uint32_t hw_rev, rf_id; const char *fw; bool ax210, integrated; };
   const CardCase cases[] = {
-      {0x43F0, 0x354, 0x0010a100, "iwlwifi-QuZ-a0-hr-b0-68.ucode", false, true}, /* this project's AX201 */
-      {0xA0F0, 0x334, 0x0010a100, "iwlwifi-Qu-b0-hr-b0-68.ucode", false, true},
-      {0x34F0, 0x338, 0x0010a100, "iwlwifi-Qu-c0-hr-b0-68.ucode", false, true},
-      {0x02F0, 0x354, 0x00108000, "iwlwifi-QuZ-a0-jf-b0-68.ucode", false, true},  /* 9560 on QuZ */
+      {0x43F0, 0x351, 0x0010a100, "iwlwifi-QuZ-a0-hr-b0-68.ucode", false, true}, /* this project's AX201 */
+      {0xA0F0, 0x331, 0x0010a100, "iwlwifi-Qu-b0-hr-b0-68.ucode", false, true},
+      {0x34F0, 0x332, 0x0010a100, "iwlwifi-Qu-c0-hr-b0-68.ucode", false, true},
+      {0x02F0, 0x351, 0x00108000, "iwlwifi-QuZ-a0-jf-b0-68.ucode", false, true},  /* 9560 on QuZ */
       {0x2723, 0x340, 0x0010a100, "iwlwifi-cc-a0-68.ucode", false, false},        /* AX200 */
       {0x2725, 0x420, 0x0010d000, "iwlwifi-ty-a0-gf-a0-68.ucode", true, false},    /* AX210: discrete */
       {0x7AF0, 0x370, 0x0010d000, "iwlwifi-so-a0-gf-a0-68.ucode", true, true},     /* AX211 */
       {0x51F0, 0x370, 0x1010d000, "iwlwifi-so-a0-gf4-a0-68.ucode", true, true},    /* AX411 */
       {0x2726, 0x420, 0x0010d000, nullptr, true, true},                             /* SnJ: no firmware */
-      {0x1234, 0x354, 0x0010a100, nullptr, false, true},
+      {0x1234, 0x351, 0x0010a100, nullptr, false, true},
   };
   for (const auto &k : cases) {
     const CardInfo c = cards::select(k.dev, k.hw_rev, k.rf_id);
@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
     if (!ok) failures++;
   }
   {
-    const CardInfo c = cards::select(0x43F0, 0x354, 0x0010a100);
+    const CardInfo c = cards::select(0x43F0, 0x351, 0x0010a100);
     if (c.xtal_latency != 12000 || c.ltr_delay != IWX_SOC_FLAGS_LTR_APPLY_DELAY_2500 || !c.low_latency_xtal || !c.tested) {
       std::printf("FAIL the tested AX201 lost its transport parameters\n");
       failures++;
@@ -91,6 +91,17 @@ int main(int argc, char **argv) {
       std::printf("FAIL the 7A70 AX211 lost its IMR / long-latency parameters\n");
       failures++;
     }
+  }
+  for (uint16_t pci : {0x7E40, 0x2729}) {
+    const CardInfo ma = cards::select(pci, 0x441, 0x0010d000, 0x2723);
+    bool ok = !ma.known && !ma.tested && ma.ax210 && ma.integrated && !ma.imr && !ma.xtal_latency &&
+              ma.firmware == "iwlwifi-ma-b0-gf-a0-89.ucode" && ma.pnvm == "iwlwifi-ma-b0-gf-a0.pnvm";
+    for (uint32_t rev : {0x440u, 0x442u, 0x445u, 0x20u, 0x371u, 0xffffffffu})
+      ok = ok && cards::select(pci, rev, 0x0010d000).firmware.empty();
+    for (uint32_t rf : {0u, 0xffffffffu, 0x1010d000u, 0x0010a000u})
+      ok = ok && cards::select(pci, 0x441, rf).firmware.empty();
+    std::printf("%s Meteor Lake %04x raw CSR identification and inactive profile\n", ok ? "ok  " : "FAIL", pci);
+    if (!ok) failures++;
   }
   std::printf("info IWX_RX_DESC_SIZE_V1 = %zu, sizeof(iwx_context_info) = %zu, "
               "sizeof(iwx_mac_ctx_cmd) = %zu\n",

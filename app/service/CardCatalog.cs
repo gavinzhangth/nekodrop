@@ -92,6 +92,11 @@ public static class CardCatalog
         new("8086", device, "Intel", family, RadioBackendKind.Iwx, AdapterCapabilities.IntelDefault,
             ProxyInf, ProxyService, ProxyProvider, IntelProviders, Active: true);
 
+    static AdapterProfile MeteorLake(string device) =>
+        new("8086", device, "Intel", "Meteor Lake (Ma)", RadioBackendKind.Iwx,
+            new(false, false, false, false, 0x2000, StationOn24GHz: false),
+            ProxyInf, ProxyService, ProxyProvider, IntelProviders, Active: false);
+
     /// <summary>Every card listed, taken or not.</summary>
     public static readonly IReadOnlyList<AdapterProfile> AllProfiles =
     [
@@ -106,6 +111,7 @@ public static class CardCatalog
         Intel("7AF0", "AX210 / AX211 / AX411"), Intel("51F0", "AX210 / AX211 / AX411"),
         Intel("51F1", "AX210 / AX211 / AX411"), Intel("54F0", "AX210 / AX211 / AX411"),
         Intel("7F70", "AX210 / AX211 / AX411"),
+        MeteorLake("7E40"), MeteorLake("2729"),
         // Built-in on-demand backend (winawdl's devourer, nekodrop-radio-rtl.exe):
         // monitor and inject only (no station, so Concurrent runs OnDemand), and
         // its registers sit in a 1 MiB BAR (>= 64 KiB).
@@ -209,6 +215,7 @@ public static class CardCatalog
     public static AdapterProfile? ManualProfile(string instanceOrHardwareId, string modelKey)
     {
         if (!TryParsePciId(instanceOrHardwareId, out var v, out var d)) return null;
+        if (Classify(instanceOrHardwareId) is { Active: false }) return null;
         var m = ManualModels.FirstOrDefault(x => x.Key == modelKey);
         if (m is null || m.VendorId != v) return null;
         return new AdapterProfile(v, d, v switch { "8086" => "Intel", "14C3" => "MediaTek", _ => "Realtek" }, m.Name + " (chosen in settings)", m.Backend,
@@ -373,10 +380,17 @@ public static class CardCatalog
 
         // Ethernet chips from the same vendors and Wi-Fi cards nekodrop does not know.
         foreach (var other in new[] { "PCI\\VEN_8086&DEV_15F3&SUBSYS_00008086\\1", "PCI\\VEN_10EC&DEV_8168&SUBSYS_00000000\\1",
-                                      "PCI\\VEN_14C3&DEV_7922&SUBSYS_00000000\\1", "PCI\\VEN_8086&DEV_7E40&SUBSYS_00908086\\1" })
+                                      "PCI\\VEN_14C3&DEV_7922&SUBSYS_00000000\\1" })
         {
             Check(MatchActive(other) is null, $"{other} would be taken");
             Check(Classify(other) is null, $"{other} is classified");
+        }
+
+        foreach (var device in new[] { "7E40", "2729" })
+        {
+            var id = $"PCI\\VEN_8086&DEV_{device}&SUBSYS_40908086&REV_20\\1";
+            Check(Classify(id) is { Active: false, Capabilities.SupportsConcurrentWifi: false }, $"{device} diagnostic profile");
+            Check(MatchActive(id) is null && ManualProfile(id, "ax200") is null, $"{device} would be taken");
         }
 
         // The vendor's driver is told from the proxy's, OEM repackages included.
