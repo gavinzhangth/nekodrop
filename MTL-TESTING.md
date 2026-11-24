@@ -1,0 +1,19 @@
+# 测试记录
+
+## 2026-11-24 基线
+
+| 对象 | 方法 | 结果 |
+|---|---|---|
+| Windows PnP | `pnputil /enum-devices /instanceid <此卡实例> /drivers` | 7E40、SUBSYS_40908086、REV_20，Started；Intel 24.40.0.4 / netwtw6e.inf。仅查询。 |
+| Intel 后端 | 按 `scripts/fetch-deps.ps1` 的固定提交稀疏获取 ForbiddenItlwm 的 firmware、许可证及 hal_iwx，再运行 `.\scripts\build-radio.ps1` | MSVC 19.51.36263、Ninja、Windows SDK 10.0.28000.0；无线进程和 iwx_selftest 链接成功，12 个 API 68 镜像和原有自测 all passed。 |
+| 安装、报告、恢复 | 分别运行 `installer/install.ps1`、`report.ps1`、`restore.ps1` 的 `-SelfTest` | 三项通过。使用脚本中的模拟数据。 |
+| Windows 服务 | `dotnet run --project app/service -c Release -- --selftest` | 沙箱内 SDK 目录访问被拒，放行 SDK/NuGet 后 17 个配置、17 个 active，自测通过。启动 SDK 时输出自动创建 ASP.NET Core HTTPS 开发证书；没有执行信任命令。以后设置 `$env:DOTNET_GENERATE_ASPNET_CERTIFICATE='false'`。 |
+
+本机有 VS 18/2022 Community、.NET SDK 8.0.428/10.0.404。系统 SDK 的四个 Include 目录未找到 km/ntddk.h。仓库的完整版发布流程还依赖 winawdl、MinGW、WDK、打包资源等，且签名流程可创建代码签名证书。本表的绿色基线覆盖无线后端和服务，不代表发布包、WiFiCx 或苹果设备测试通过。
+
+## 逐级实机验收（待批准）
+
+1. 先核对离线恢复文件及包身份。只读确认原始 CSR_HW_REV、CSR_HW_RF_ID、PCI/subsystem，记录值与候选镜像。A0、未知组合或全一读数在此停止。
+2. 单独批准上电/DMA 阶段，记录 IML、段数、环参数、ALIVE 版本/长度/status、SKU 匹配、PNVM 完成和超时；每次失败都验证还卡。在获得有效 SKU 之前不选 PNVM 块。
+3. 通过初始化后，依次验证被动 RX、合法信道和时间戳、单播 ACK、信道切换和 AWDL 同步。与苹果设备分别测试双方发现、发件、收件、取消、超时和哈希一致；不依赖共同 WLAN。
+4. On-Demand 每轮结束核对 Intel 驱动、Windows WLAN 及互联网恢复。分开记录服务后台接收、右键发送。Concurrent 再测同/异信道、AP 重连、吞吐和长循环；睡眠、唤醒、异常退出另记。每行记录硬件/系统、固件摘要、提交、模式、对端版本、操作和结果。个人设备名及地址只保留本地。
