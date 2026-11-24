@@ -747,16 +747,15 @@ bool IwxDevice::load_pnvm() {
   _pnvm_sections.clear();
   _pnvm_raw.clear();
   plat_fence();
-  _pnvm_done = false;
-  if (nic_lock()) {
-    write_umac_prph(IWX_UREG_DOORBELL_TO_ISR6, IWX_UREG_DOORBELL_TO_ISR6_PNVM);
-    nic_unlock();
-  }
+  _pnvm_done = _pnvm_ok = false;
+  if (!nic_lock()) { _log("PNVM: cannot acquire NIC for the doorbell"); return false; }
+  write_umac_prph(IWX_UREG_DOORBELL_TO_ISR6, IWX_UREG_DOORBELL_TO_ISR6_PNVM);
+  nic_unlock();
   if (!wait_for([&] { return _pnvm_done; }, 2000)) {
     _log("PNVM: no PNVM_INIT_COMPLETE from the firmware");
     return false;
   }
-  return true;
+  return _pnvm_ok;
 }
 
 /* iwx_run_init_mvm_ucode(readnvm = 1) followed by the parts of iwx_init_hw
@@ -2029,24 +2028,31 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
     handle_tx_resp(payload, plen, static_cast<unsigned>(idx));
     break;
   case IWX_ALIVE: {
-    if (plen == sizeof(iwx_alive_resp_v4)) {
-      const auto *r = reinterpret_cast<const iwx_alive_resp_v4 *>(payload);
-      _alive_ok = le16toh(r->status) == IWX_ALIVE_STATUS_OK;
-      _lmac_error_table = le32toh(r->lmac_data[0].dbg_ptrs.error_event_table_ptr);
-      _umac_error_table = le32toh(r->umac_data.dbg_ptrs.error_info_addr);
-    } else if (plen >= sizeof(iwx_alive_resp_v5)) {
-      const auto *r = reinterpret_cast<const iwx_alive_resp_v5 *>(payload);
-      _alive_ok = le16toh(r->status) == IWX_ALIVE_STATUS_OK;
-      _lmac_error_table = le32toh(r->lmac_data[0].dbg_ptrs.error_event_table_ptr);
-      _umac_error_table = le32toh(r->umac_data.dbg_ptrs.error_info_addr);
-      for (int i = 0; i < 3; i++) _sku_id[i] = le32toh(r->sku_id.data[i]);
-    }
+    const auto ver = _fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE);
+    FwAlive alive;
+    bool valid = decode_alive(ver, payload, plen, alive);
+    // Older radios historically dispatched v4/v5 by length. Keep that
+    // fallback for API 68 without accepting a truncated MA v6 notification.
+    if (!valid && !_fw.has_capa(kMldApi)) valid = decode_alive(IWX_FW_CMD_VER_UNKNOWN, payload, plen, alive);
+    _alive_ok = valid && alive.status == IWX_ALIVE_STATUS_OK;
+    _sku_id = alive.sku;
+    _lmac_error_table = alive.lmac_error;
+    _umac_error_table = alive.umac_error;
+    _log("ALIVE: version " + std::to_string(ver) + ", bytes " + std::to_string(plen) +
+         (valid ? ", status " + hex(alive.status) + ", SKU " + hex(_sku_id[0]) + "/" +
+                  hex(_sku_id[1]) + "/" + hex(_sku_id[2]) : ", invalid layout"));
     _alive_seen = true;
     break;
   }
-  case IWX_WIDE_ID(IWX_REGULATORY_AND_NVM_GROUP, IWX_PNVM_INIT_COMPLETE_NTFY):
+  case IWX_WIDE_ID(IWX_REGULATORY_AND_NVM_GROUP, IWX_PNVM_INIT_COMPLETE_NTFY): {
+    uint32_t status = 0;
+    if (plen == sizeof(status)) std::memcpy(&status, payload, sizeof(status));
+    _log(plen == sizeof(status) ? "PNVM: completion status " + hex(status) : "PNVM: invalid completion length");
+    // Legacy firmware follows iwlwifi and treats the status as informational.
+    _pnvm_ok = plen == sizeof(status) && (!_fw.has_capa(kFragmentedPnvm) || status == 0);
     _pnvm_done = true;
     break;
+  }
   case IWX_INIT_COMPLETE_NOTIF:
     _init_complete = true;
     break;

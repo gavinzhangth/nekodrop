@@ -60,3 +60,10 @@ constexpr size_t kPnvmMaxChunks = 64; /* IPC_DRAM_MAP_ENTRY_NUM_MAX */
 constexpr unsigned kFragmentedPnvm = 32, kMldApi = 110;
 bool parse_pnvm(const std::vector<uint8_t> &raw, uint32_t mac, uint32_t rf,
                 std::vector<PnvmSection> &sections, std::string &error);
+
+struct FwAlive {
+  uint16_t status = 0;
+  std::array<uint32_t, 3> sku{};
+  uint32_t lmac_error = 0, umac_error = 0;
+};
+bool decode_alive(uint8_t notif_ver, const uint8_t *payload, size_t len, FwAlive &alive);

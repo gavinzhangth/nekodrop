@@ -41,6 +41,7 @@
 #include "coex_plan.h"
 #include "awdl_schedule.h"
 #include "iwx.h"
+#include "iwxreg.h"
 #include "wifi_sta.h"
 #include "pipe_server.h"
 #include "kdev.h"
@@ -341,10 +342,32 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+  // Technician-only probe for an already bound MA. Exit before starting any
+  // radio thread, allocating DMA, setting close operations or writing a CSR.
+  if (argc >= 2 && std::strcmp(argv[1], "--identify-mtl") == 0) {
+    if (argc != 2) return 2;
+    RegProxy proxy;
+    std::string error;
+    if (!proxy.open(error)) { std::fprintf(stderr, "%s\n", error.c_str()); return 1; }
+    if (proxy.vendor() != 0x8086 || (proxy.device() != 0x7e40 && proxy.device() != 0x2729)) {
+      std::fprintf(stderr, "The open proxy does not belong to an Intel MA device.\n");
+      return 1;
+    }
+    const auto rev = proxy.read32(IWX_CSR_HW_REV);
+    const auto rf = proxy.read32(IWX_CSR_HW_RF_ID);
+    std::printf("PCI %04x:%04x subsystem device %04x CSR_HW_REV=0x%08x CSR_HW_RF_ID=0x%08x\n",
+                proxy.vendor(), proxy.device(), proxy.subsystem(), rev, rf);
+    if (!rev || !rf || rev == UINT32_MAX || rf == UINT32_MAX) return 1;
+    const auto card = cards::select(static_cast<uint16_t>(proxy.device()), rev, rf);
+    std::printf("MAC=0x%x step=0x%x RF=0x%x RF step=0x%x CDB=%u\n%s\n",
+                cards::mac_type(rev), rev & 15, cards::rf_type(rf), (rf >> 8) & 15,
+                static_cast<unsigned>(cards::rf_cdb(rf)), card.why.c_str());
+    return 0; /* the reads completed, including on an unsupported stepping */
+  }
   Options opt;
   if (!parse_options(argc, argv, opt)) {
     std::fprintf(stderr,
-                 "usage: %s <channel> [--width 20|40|80] [--country XX]\n"
+                 "usage: %s --identify-mtl | <channel> [--width 20|40|80] [--country XX]\n"
                  "          [--mac-type listener|ibss|sta] [--firmware DIR]\n"
                  "          [--data-rate 6|12|24|36|48|54|MCS0..MCS15] [--verbose]\n",
                  argv[0]);

@@ -20,6 +20,21 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
     if (length) std::memcpy(out.data() + pos + 8, body.data(), length);
   };
   std::string error;
+  // Prefix fields and lengths from the firmware ABI, with an IMR tail for v6.
+  iwx_alive_resp_v5 record{};
+  record.status = IWX_ALIVE_STATUS_OK;
+  record.sku_id.data[2] = 0x12345678;
+  record.umac_data.dbg_ptrs.error_info_addr = 0x1234;
+  std::array<uint8_t, sizeof(record) + 16> alive_bytes{};
+  std::memcpy(alive_bytes.data(), &record, sizeof(record));
+  FwAlive alive;
+  check(decode_alive(6, alive_bytes.data(), alive_bytes.size(), alive) && alive.status == IWX_ALIVE_STATUS_OK &&
+        alive.sku[2] == 0x12345678 && alive.umac_error == 0x1234, "ALIVE v6 reads SKU before IMR");
+  check(!decode_alive(6, alive_bytes.data(), sizeof(record), alive) &&
+        !decode_alive(8, alive_bytes.data(), alive_bytes.size(), alive), "ALIVE refuses short and unknown layouts");
+  check(decode_alive(5, alive_bytes.data(), sizeof(record), alive) &&
+        decode_alive(IWX_FW_CMD_VER_UNKNOWN, alive_bytes.data(), sizeof(iwx_alive_resp_v4), alive) &&
+        alive.sku[2] == 0, "legacy ALIVE v4/v5 layouts");
   Firmware fw;
   std::vector<uint8_t> image(sizeof(iwx_tlv_ucode_header));
   const uint32_t magic = IWX_TLV_UCODE_MAGIC;

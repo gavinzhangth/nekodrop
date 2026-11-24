@@ -293,6 +293,7 @@ private:
   std::vector<uint8_t> _pnvm_raw;
   std::array<uint32_t, 3> _sku_id{};
   bool _pnvm_done = false;
+  bool _pnvm_ok = false;
   /* TFD write pointers run modulo 256 (22000) or 65536 (AX210); the slot is
    * the pointer modulo the ring size. */
   unsigned wrap() const { return gen3() ? 65536u : 256u; }

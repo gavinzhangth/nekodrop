@@ -82,6 +82,31 @@ uint8_t Firmware::notif_version(uint8_t group, uint8_t cmd) const {
   return IWX_FW_CMD_VER_UNKNOWN;
 }
 
+bool decode_alive(uint8_t notif_ver, const uint8_t *payload, size_t len, FwAlive &alive) {
+  /* v6/v7 append IMR_ALIVE_INFO_API_S_VER_1 (u64 base, u32 size, u32 enabled)
+   * to v5. Legacy images may omit the notification version from their table. */
+  const size_t v4 = sizeof(iwx_alive_resp_v4), v5 = sizeof(iwx_alive_resp_v5);
+  const size_t v6 = v5 + 16;
+  switch (notif_ver) {
+  case 6: case 7: if (len != v6) return false; break;
+  case 5: if (len != v5) return false; break;
+  case 4: if (len != v4) return false; break;
+  case IWX_FW_CMD_VER_UNKNOWN:
+    if (len != v4 && len != v5) return false;
+    break;
+  default: return false;
+  }
+  iwx_alive_resp_v4 prefix;
+  std::memcpy(&prefix, payload, v4);
+  alive.status = le16toh(prefix.status);
+  alive.lmac_error = le32toh(prefix.lmac_data[0].dbg_ptrs.error_event_table_ptr);
+  alive.umac_error = le32toh(prefix.umac_data.dbg_ptrs.error_info_addr);
+  alive.sku = {};
+  static_assert(offsetof(iwx_alive_resp_v5, sku_id) == sizeof(prefix));
+  if (len >= v5) std::memcpy(alive.sku.data(), payload + v4, sizeof(iwx_sku_id));
+  return true;
+}
+
 bool Firmware::parse_image(std::string &error) {
   if (raw.size() < sizeof(iwx_tlv_ucode_header)) {
     error = "firmware file too short";

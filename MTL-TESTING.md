@@ -21,6 +21,12 @@
 
 另外从 Microsoft NuGet 在项目内展开 WDK 10.0.26100.6584。对 `051c038` 的独立检出和 M2 工作树分别运行 `scripts/build-kdriver.ps1`，均链接出未签名的 WiFiCx SYS 并生成 catalog。没有加载这些产物。
 
+## M3 通知和只读入口
+
+合成 ALIVE v4/v5/v6 测试验证 status、SKU 位置、UMAC 调试指针和错误长度。两个 MA 镜像均报告 ALIVE v6；真实通知尚未取得。设备路径记录实际版本、长度、status、SKU 及 PNVM 返回状态，固件拒绝与等待超时可以分别定位。
+
+`winawdl_radio.exe --identify-mtl` 是供**另行授权后**使用的诊断入口。它需要已合法绑定的 regproxy，确认物理 PCI ID 后只读取两个固定 CSR，直接退出。诊断退出码 0 仅表示读数成功；随后还要看候选选择结果。不要为了测试此命令运行安装脚本。当前正式 INF 不匹配 MA。若已有该机 Linux 启动日志，读取同一 PCI 设备的原始修订值和完整 loaded firmware 行是优先途径，也无需为采集旧日志重新启动。
+
 ## 逐级实机验收（待批准）
 
 1. 先核对离线恢复文件及包身份。只读确认原始 CSR_HW_REV、CSR_HW_RF_ID、PCI/subsystem，记录值与候选镜像。A0、未知组合或全一读数在此停止。
