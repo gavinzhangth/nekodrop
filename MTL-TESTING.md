@@ -15,6 +15,12 @@
 
 原构建脚本重跑通过。两个 MA PCI ID 的合成 raw CSR 用例覆盖 B0/GF、A0、非 B 步进、丢失高步进位会误认 B0 的 0x445、错误 MAC、CDB 和无效 RFID。手工选择 AX200 也不能启动 MA。服务自测现为 19 个配置、17 个 active；安装、报告、恢复三个脚本自测通过。
 
+## M2 离线结果
+
+`.\scripts\fetch-mtl-firmware.ps1` 校验固定提交的 2 份镜像、PNVM、许可证；再次运行使用本地已验证文件。`.\scripts\build-radio.ps1 -TestMeteorLake` 编译无线进程和测试并同时检查原有镜像。实际读出 83.d24e06ed.0 和 89.a67023b2.0，两者均有 60 个运行段记录及 13,944 字节 IML。89 额外报告 capability 129。MA PNVM 的四个候选 SKU 各含两段，总长分别为 13,660、13,840、13,584、13,684 字节；均来自发布文件。测试覆盖长短不符、缺尾部 padding、命令项截断、capability 索引溢出、重载保留有效镜像、SKU/HW_TYPE 筛选、两种 PNVM 布局和超出预留空间。旧 So、So/GF4、Ty 的三个 PNVM 均按真实文件回归通过。
+
+另外从 Microsoft NuGet 在项目内展开 WDK 10.0.26100.6584。对 `051c038` 的独立检出和 M2 工作树分别运行 `scripts/build-kdriver.ps1`，均链接出未签名的 WiFiCx SYS 并生成 catalog。没有加载这些产物。
+
 ## 逐级实机验收（待批准）
 
 1. 先核对离线恢复文件及包身份。只读确认原始 CSR_HW_REV、CSR_HW_RF_ID、PCI/subsystem，记录值与候选镜像。A0、未知组合或全一读数在此停止。

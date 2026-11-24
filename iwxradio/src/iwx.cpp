@@ -8,6 +8,7 @@
  * by side.
  */
 #include "iwx.h"
+#include "pnvm_dma.h"
 
 #include "plat.h"
 
@@ -29,8 +30,6 @@ namespace {
 constexpr unsigned kTxQueueSize22000 = IWX_TFD_QUEUE_SIZE_MAX;
 constexpr unsigned kTxQueueSizeAx210 = 128;
 constexpr unsigned kTxPayloadSlot = 4096;
-/* Every PNVM section shipped is at most 14 KiB (4 pages). */
-constexpr size_t kPnvmPagesMax = 4;
 /* More pages are locked, a batch at a time, until the buffers fit; never
  * more than half the memory Windows has free. */
 constexpr int kDmaGrowRounds = 7;
@@ -226,7 +225,10 @@ bool IwxDevice::alloc_rings(std::string &error) {
   if (_opt.aggregate) need.push_back(pages_of(tx_count * sizeof(iwx_tfh_tfd)));
   need.push_back(pages_of(IWX_RX_MQ_RING_COUNT * (gen3() ? sizeof(iwx_rx_completion_desc) : sizeof(uint32_t))));
   need.push_back(pages_of(IWX_RX_MQ_RING_COUNT * (gen3() ? sizeof(iwx_rx_transfer_desc) : sizeof(uint64_t))));
-  if (gen3()) need.push_back(kPnvmPagesMax);
+  const bool fragmented = _fw.has_capa(kFragmentedPnvm);
+  const auto pnvm_sizes = pnvm_reservations(_pnvm_sections, fragmented);
+  for (size_t bytes : pnvm_sizes) need.push_back(pages_of(bytes));
+  if (fragmented && !pnvm_sizes.empty()) need.push_back(1);
   for (int i = 0; i < 4; i++) need.push_back(8); /* margin: first fit is not best fit */
   const auto report = [&](const char *what) {
     _log(std::string("DMA: ") + what + " " + std::to_string(_dma.pages_locked()) + " pages, longest physical run " +
@@ -483,40 +485,6 @@ void IwxDevice::set_ltr() {
 
 /* iwx_start_fw + iwx_ctxt_info_init + iwx_load_firmware, waiting for ALIVE
  * by polling instead of sleeping on the interrupt. */
-namespace {
-/* The largest PNVM section (SEC_RT data of one PNVM_SKU block) for this MAC
- * and radio type, to reserve its buffer before the SKU is known. */
-size_t pnvm_max_section(const std::vector<uint8_t> &raw, uint32_t mac, uint32_t rf) {
-  const auto u32 = [](const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; };
-  const auto u16 = [](const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8; };
-  size_t best = 0, cur = 0;
-  bool in_block = false, hw = false;
-  const uint8_t *d = raw.data();
-  size_t len = raw.size();
-  while (len >= 8) {
-    const uint32_t type = u32(d), tl = u32(d + 4);
-    d += 8;
-    len -= 8;
-    if (len < tl) break;
-    if (type == IWX_UCODE_TLV_PNVM_SKU) {
-      if (in_block && hw) best = std::max(best, cur);
-      in_block = true;
-      hw = false;
-      cur = 0;
-    } else if (in_block && type == IWX_UCODE_TLV_HW_TYPE && tl >= 4) {
-      hw = hw || (u16(d) == mac && u16(d + 2) == rf);
-    } else if (in_block && type == IWX_UCODE_TLV_SEC_RT && tl >= 4 && u32(d) != 0xddddeeee) {
-      cur += tl - 4;
-    }
-    const size_t step = roundup(tl, 4);
-    if (step > len) break;
-    d += step;
-    len -= step;
-  }
-  if (in_block && hw) best = std::max(best, cur);
-  return best;
-}
-} // namespace
 
 bool IwxDevice::load_firmware(std::string &error) {
   if (!prepare_card_hw()) {
@@ -612,21 +580,16 @@ bool IwxDevice::load_firmware(std::string &error) {
    * but its buffer has to come from the pool before trim() hands the rest
    * back: allocated afterwards it never fit ("PNVM: out of DMA memory"), and
    * the firmware asserted at NVM_ACCESS_COMPLETE (issues #2, #7, #8). */
-  if (gen3() && !_card.pnvm.empty()) {
-    std::string path = _opt.firmware_dir, err;
-    if (!path.empty() && path.back() != '\\' && path.back() != '/') path += '\\';
-    if (!plat_read_file(path + _card.pnvm, _pnvm_raw, err)) {
-      _log("PNVM: " + err);
-      _pnvm_raw.clear();
-    } else if (const size_t max_section = pnvm_max_section(_pnvm_raw, cards::mac_type(_hw_rev),
-                                                           cards::rf_type(_hw_rf_id))) {
-      /* Only this card's largest section (at most 4 pages), not the file. */
-      _pnvm_buf = _dma.alloc(max_section, 4096);
-      if (!_pnvm_buf) {
-        error = "out of DMA memory for the platform NVM (PNVM)";
-        return false;
-      }
-    }
+  const bool fragmented = _fw.has_capa(kFragmentedPnvm);
+  _pnvm_buffers.clear();
+  for (size_t bytes : pnvm_reservations(_pnvm_sections, fragmented)) {
+    DmaBuf buf = _dma.alloc(bytes, 4096);
+    if (!buf) { error = "out of DMA memory for PNVM payload"; return false; }
+    _pnvm_buffers.push_back(buf);
+  }
+  if (fragmented && !_pnvm_buffers.empty()) {
+    _pnvm_map = _dma.alloc(kPnvmMaxChunks * sizeof(uint64_t), 4096);
+    if (!_pnvm_map) { error = "out of DMA memory for PNVM address table"; return false; }
   }
   _dma.trim();
   _log("DMA: " + std::to_string(_dma.pages_used()) + " pages in use, the rest returned");
@@ -752,70 +715,38 @@ bool IwxDevice::load_firmware(std::string &error) {
   return true;
 }
 
-namespace {
-uint32_t le32_at(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
-uint16_t le16_at(const uint8_t *p) { return static_cast<uint16_t>(p[0] | p[1] << 8); }
-} // namespace
 
 /* iwx_load_pnvm + iwx_read_pnvm + iwx_pnvm_handle_section: the platform NVM
  * section for this SKU and MAC/radio, from iwlwifi-*.pnvm, goes to the
  * firmware through the peripheral scratch; then the doorbell, and the
  * firmware answers PNVM_INIT_COMPLETE. */
 bool IwxDevice::load_pnvm() {
-  if (!_sku_id[0] && !_sku_id[1] && !_sku_id[2]) return true; /* nothing to do */
-  std::vector<uint8_t> section;
-  if (!_pnvm_raw.empty()) { /* read in load_firmware, before the pool was trimmed */
-    {
-      const uint8_t *data = _pnvm_raw.data();
-      size_t len = _pnvm_raw.size();
-      while (len >= 8 && section.empty()) {
-        const uint32_t type = le32_at(data), tlv_len = le32_at(data + 4);
-        len -= 8;
-        data += 8;
-        if (len < tlv_len || roundup(tlv_len, 4) > len) break;
-        if (type == IWX_UCODE_TLV_PNVM_SKU && tlv_len >= 12 && le32_at(data) == _sku_id[0] &&
-            le32_at(data + 4) == _sku_id[1] && le32_at(data + 8) == _sku_id[2]) {
-          /* This SKU's section: the TLVs up to the next SKU. */
-          const uint8_t *s = data + roundup(tlv_len, 4);
-          size_t slen = len - roundup(tlv_len, 4);
-          bool hw_match = false;
-          std::vector<uint8_t> collected;
-          while (slen >= 8) {
-            const uint32_t st = le32_at(s), sl = le32_at(s + 4);
-            slen -= 8;
-            s += 8;
-            if (slen < sl) break;
-            if (st == IWX_UCODE_TLV_PNVM_SKU) break;
-            if (st == IWX_UCODE_TLV_HW_TYPE && sl >= 4 && !hw_match)
-              hw_match = le16_at(s) == cards::mac_type(_hw_rev) && le16_at(s + 2) == cards::rf_type(_hw_rf_id);
-            if (st == IWX_UCODE_TLV_SEC_RT && sl >= 4 && le32_at(s) != 0xddddeeee)
-              collected.insert(collected.end(), s + 4, s + sl);
-            if (roundup(sl, 4) > slen) break;
-            slen -= roundup(sl, 4);
-            s += roundup(sl, 4);
-          }
-          if (hw_match && !collected.empty()) section = std::move(collected);
-          else _log("PNVM: this SKU's section is for another MAC/radio");
-        }
-        data += roundup(tlv_len, 4);
-        len -= roundup(tlv_len, 4);
-      }
-    }
+  const bool fragmented = _fw.has_capa(kFragmentedPnvm);
+  if (_sku_id == std::array<uint32_t, 3>{}) {
+    if (fragmented && !_card.pnvm.empty()) { _log("PNVM: ALIVE has no SKU"); return false; }
+    return true;
   }
-  if (!section.empty()) {
-    if (!_pnvm_buf || section.size() > _pnvm_buf.size) {
-      _log("PNVM: no buffer for " + std::to_string(section.size()) + " bytes");
-    } else {
-      std::memcpy(_pnvm_buf.va, section.data(), section.size());
-      auto &ctrl = reinterpret_cast<iwx_prph_scratch *>(_prph_scratch.va)->ctrl_cfg;
-      ctrl.pnvm_cfg.pnvm_base_addr = htole64(_pnvm_buf.pa);
-      ctrl.pnvm_cfg.pnvm_size = htole32(static_cast<uint32_t>(section.size()));
-      _log("PNVM: " + std::to_string(section.size()) + " bytes for this SKU");
+  const auto it = std::find_if(_pnvm_sections.begin(), _pnvm_sections.end(),
+                               [&](const PnvmSection &s) { return s.sku == _sku_id; });
+  if (it != _pnvm_sections.end()) {
+    if (!stage_pnvm(*it, _pnvm_raw, fragmented, _pnvm_buffers, _pnvm_map)) {
+      _log("PNVM: cannot stage the selected SKU");
+      return false;
     }
+    auto &cfg = reinterpret_cast<iwx_prph_scratch *>(_prph_scratch.va)->ctrl_cfg.pnvm_cfg;
+    cfg.pnvm_base_addr = htole64(fragmented ? _pnvm_map.pa : _pnvm_buffers.front().pa);
+    cfg.pnvm_size = htole32(static_cast<uint32_t>(it->size));
+    _log("PNVM: " + std::to_string(it->size) + " bytes for this SKU (" +
+         std::to_string(it->chunks.size()) + " chunks)");
+  } else if (fragmented && !_card.pnvm.empty()) {
+    _log("PNVM: no hardware/SKU match for required fragmented image");
+    return false;
   } else {
     _log("PNVM: none for this SKU; the firmware goes on without it");
   }
+  _pnvm_sections.clear();
   _pnvm_raw.clear();
+  plat_fence();
   _pnvm_done = false;
   if (nic_lock()) {
     write_umac_prph(IWX_UREG_DOORBELL_TO_ISR6, IWX_UREG_DOORBELL_TO_ISR6_PNVM);
@@ -933,6 +864,24 @@ bool IwxDevice::open(const Options &options, std::string &error) {
   std::string path = _opt.firmware_dir;
   if (!path.empty() && path.back() != '\\' && path.back() != '/') path += '\\';
   if (!_fw.load(path + _fw_name, error)) return false;
+  _pnvm_sections.clear();
+  _pnvm_raw.clear();
+  if (gen3() && !_card.pnvm.empty()) {
+    std::string read_error;
+    if (plat_read_file(path + _card.pnvm, _pnvm_raw, read_error)) {
+      if (!parse_pnvm(_pnvm_raw, cards::mac_type(_hw_rev), cards::rf_type(_hw_rf_id),
+                      _pnvm_sections, error)) return false;
+      if (_fw.has_capa(kFragmentedPnvm) && _pnvm_sections.empty()) {
+        error = "PNVM has no section for this MAC/RF";
+        return false;
+      }
+    } else if (_fw.has_capa(kFragmentedPnvm)) {
+      error = read_error;
+      return false;
+    } else {
+      _log("PNVM: " + read_error);
+    }
+  }
   if (!alloc_rings(error)) return false;
   if (!start_hw()) {
     error = "hardware start failed";

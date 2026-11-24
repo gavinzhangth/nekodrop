@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 #include "iwxreg.h"
 
@@ -14,6 +15,27 @@ uint32_t u32_at(const uint8_t *p) {
   uint32_t v;
   std::memcpy(&v, p, 4);
   return v;
+}
+
+/* Consume one aligned TLV or report its file offset. Both the published
+ * ucode and PNVM use this framing. Check padding before exposing the body. */
+bool next_tlv(const std::vector<uint8_t> &raw, size_t &pos, uint32_t &type,
+              const uint8_t *&body, size_t &size, std::string &error) {
+  const size_t start = pos;
+  if (raw.size() - pos >= 8) {
+    type = u32_at(raw.data() + pos);
+    size = u32_at(raw.data() + pos + 4);
+    pos += 8;
+    const size_t padding = (4 - (size & 3)) & 3;
+    const size_t left = raw.size() - pos;
+    if (size <= left && padding <= left - size) {
+      body = raw.data() + pos;
+      pos += size + padding;
+      return true;
+    }
+  }
+  error = "truncated TLV at byte " + std::to_string(start);
+  return false;
 }
 
 std::string version_string(uint32_t major, uint32_t minor, uint32_t api) {
@@ -42,9 +64,26 @@ uint8_t Firmware::cmd_version(uint8_t group, uint8_t cmd) const {
 }
 
 bool Firmware::load(const std::string &path, std::string &error) {
-  if (!plat_read_file(path, raw, error)) return false;
-  const size_t got = raw.size();
-  if (got != raw.size() || raw.size() < sizeof(iwx_tlv_ucode_header)) {
+  std::vector<uint8_t> bytes;
+  return plat_read_file(path, bytes, error) && parse(std::move(bytes), error);
+}
+
+bool Firmware::parse(std::vector<uint8_t> bytes, std::string &error) {
+  Firmware next;
+  next.raw = std::move(bytes);
+  if (!next.parse_image(error)) return false;
+  *this = std::move(next);
+  return true;
+}
+
+uint8_t Firmware::notif_version(uint8_t group, uint8_t cmd) const {
+  for (const auto &v : cmd_versions)
+    if (v.group == group && v.cmd == cmd) return v.notif_ver;
+  return IWX_FW_CMD_VER_UNKNOWN;
+}
+
+bool Firmware::parse_image(std::string &error) {
+  if (raw.size() < sizeof(iwx_tlv_ucode_header)) {
     error = "firmware file too short";
     return false;
   }
@@ -55,20 +94,12 @@ bool Firmware::load(const std::string &path, std::string &error) {
   }
   version = version_string(IWX_UCODE_MAJOR(le32toh(hdr->ver)), IWX_UCODE_MINOR(le32toh(hdr->ver)),
                            IWX_UCODE_API(le32toh(hdr->ver)));
-  const uint8_t *data = hdr->data;
-  size_t len = raw.size() - sizeof(*hdr);
-
-  while (len >= sizeof(iwx_ucode_tlv)) {
-    iwx_ucode_tlv tlv;
-    std::memcpy(&tlv, data, sizeof(tlv));
-    const size_t tlv_len = le32toh(tlv.length);
-    const uint32_t type = le32toh(tlv.type);
-    len -= sizeof(tlv);
-    data += sizeof(tlv);
-    if (len < tlv_len) {
-      error = "firmware truncated in TLV " + std::to_string(type);
-      return false;
-    }
+  size_t pos = sizeof(*hdr);
+  while (pos < raw.size()) {
+    const uint8_t *data;
+    size_t tlv_len;
+    uint32_t type;
+    if (!next_tlv(raw, pos, type, data, tlv_len, error)) return false;
     switch (type) {
     case IWX_UCODE_TLV_SEC_RT:
       if (tlv_len < 4) {
@@ -90,7 +121,7 @@ bool Firmware::load(const std::string &path, std::string &error) {
       if (tlv_len == sizeof(iwx_ucode_api)) {
         const uint32_t idx = u32_at(data), flags = u32_at(data + 4);
         for (unsigned i = 0; i < 32; i++)
-          if ((flags >> i) & 1 && i + 32 * idx < sizeof(ucode_api) * 8)
+          if (idx < sizeof(ucode_api) / 4 && ((flags >> i) & 1))
             setbit_u8(ucode_api, i + 32 * idx);
       }
       break;
@@ -98,7 +129,7 @@ bool Firmware::load(const std::string &path, std::string &error) {
       if (tlv_len == sizeof(iwx_ucode_capa)) {
         const uint32_t idx = u32_at(data), flags = u32_at(data + 4);
         for (unsigned i = 0; i < 32; i++)
-          if ((flags >> i) & 1 && i + 32 * idx < sizeof(capa) * 8)
+          if (idx < sizeof(capa) / 4 && ((flags >> i) & 1))
             setbit_u8(capa, i + 32 * idx);
       }
       break;
@@ -111,6 +142,10 @@ bool Firmware::load(const std::string &path, std::string &error) {
       iml_len = tlv_len;
       break;
     case IWX_UCODE_TLV_CMD_VERSIONS:
+      if (tlv_len % 4) {
+        error = "partial firmware command-version entry";
+        return false;
+      }
       cmd_versions.clear();
       for (size_t off = 0; off + 4 <= tlv_len; off += 4)
         cmd_versions.push_back({data[off], data[off + 1], data[off + 2], data[off + 3]});
@@ -118,13 +153,54 @@ bool Firmware::load(const std::string &path, std::string &error) {
     default:
       break;
     }
-    if (roundup(tlv_len, 4) > len) break;
-    len -= roundup(tlv_len, 4);
-    data += roundup(tlv_len, 4);
   }
   if (regular.empty()) {
     error = "firmware has no runtime image";
     return false;
   }
+  return true;
+}
+
+bool parse_pnvm(const std::vector<uint8_t> &raw, uint32_t mac, uint32_t rf,
+                std::vector<PnvmSection> &sections, std::string &error) {
+  std::vector<PnvmSection> result;
+  PnvmSection block;
+  bool have_sku = false, match = false;
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    const uint8_t *data;
+    size_t size;
+    uint32_t type;
+    if (!next_tlv(raw, pos, type, data, size, error)) return false;
+    if (type == IWX_UCODE_TLV_PNVM_SKU) {
+      if (size != 12) { error = "invalid PNVM SKU length"; return false; }
+      if (match && block.size) result.push_back(std::move(block));
+      block = {};
+      for (size_t i = 0; i < 3; ++i) block.sku[i] = u32_at(data + 4 * i);
+      have_sku = true;
+      match = false;
+    } else if (have_sku && type == IWX_UCODE_TLV_HW_TYPE) {
+      if (size < 4) { error = "short PNVM hardware type"; return false; }
+      const uint32_t hw = u32_at(data);
+      match = match || ((hw & 0xffff) == mac && (hw >> 16) == rf);
+    } else if (have_sku && (type == IWX_UCODE_TLV_SEC_RT || type == 7 /* MEM_DESC */)) {
+      size_t header = type == IWX_UCODE_TLV_SEC_RT ? 4 : 8;
+      if (size < header) { error = "short PNVM payload"; return false; }
+      if (type == IWX_UCODE_TLV_SEC_RT && u32_at(data) == 0xddddeeee) continue;
+      if (header == 8 && u32_at(data + 4) != size - header) {
+        error = "invalid PNVM memory descriptor length";
+        return false;
+      }
+      if (size == header || block.chunks.size() == kPnvmMaxChunks) {
+        error = "empty PNVM payload or too many chunks";
+        return false;
+      }
+      block.chunks.push_back({static_cast<size_t>(data - raw.data()) + header, size - header});
+      block.size += size - header;
+    }
+  }
+  if (!have_sku) { error = "PNVM has no SKU"; return false; }
+  if (match && block.size) result.push_back(std::move(block));
+  sections = std::move(result);
   return true;
 }

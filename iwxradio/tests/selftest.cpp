@@ -15,6 +15,7 @@
 #include "../src/crypto.h"
 #include "../src/wpa3.h"
 #include "radio_backend_test.h"
+#include "mtl_test.h"
 #include <cstring>
 #include <vector>
 
@@ -31,6 +32,7 @@ static int failures = 0;
   } while (0)
 
 int main(int argc, char **argv) {
+  failures += mtl_tests(argc > 2 ? argv[2] : nullptr, argc > 1 ? argv[1] : nullptr);
   /* Sizes from Linux iwlwifi's fw/api headers for the same API versions. */
   EXPECT_SIZE(iwx_tfh_tb, 10);
   EXPECT_SIZE(iwx_tfh_tfd, 256);

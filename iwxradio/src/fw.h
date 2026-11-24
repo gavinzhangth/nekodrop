@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -20,21 +21,42 @@ struct FwCmdVersion {
 };
 
 struct Firmware {
+  Firmware() = default;
+  Firmware(const Firmware &) = delete; /* section and IML pointers refer to raw */
+  Firmware &operator=(const Firmware &) = delete;
+  Firmware(Firmware &&) = default;
+  Firmware &operator=(Firmware &&) = default;
   std::vector<uint8_t> raw;
   std::string version;
   std::vector<FwSection> regular; /* LMAC, separator, UMAC, separator, paging */
   uint32_t phy_config = 0;
   uint32_t calib_event_trigger = 0, calib_flow_trigger = 0;
   uint8_t ucode_api[16] = {};  /* bit per IWX_UCODE_TLV_API_* */
-  uint8_t capa[16] = {};       /* bit per IWX_UCODE_TLV_CAPA_* */
+  uint8_t capa[20] = {};       /* MA API 89 defines a fifth capability word */
   std::vector<FwCmdVersion> cmd_versions;
   /* AX210 family: the image loader the card runs before the firmware. */
   const uint8_t *iml = nullptr;
   size_t iml_len = 0;
 
   bool load(const std::string &path, std::string &error);
+  bool parse(std::vector<uint8_t> bytes, std::string &error);
   bool has_api(unsigned bit) const;
   bool has_capa(unsigned bit) const;
   /* IWX_FW_CMD_VER_UNKNOWN (99) when the firmware does not say. */
   uint8_t cmd_version(uint8_t group, uint8_t cmd) const;
+  uint8_t notif_version(uint8_t group, uint8_t cmd) const;
+private:
+  bool parse_image(std::string &error);
 };
+
+/* File offsets keep the PNVM view valid when its byte vector is moved. */
+struct PnvmChunk { size_t offset, size; };
+struct PnvmSection {
+  std::array<uint32_t, 3> sku{};
+  std::vector<PnvmChunk> chunks;
+  size_t size = 0;
+};
+constexpr size_t kPnvmMaxChunks = 64; /* IPC_DRAM_MAP_ENTRY_NUM_MAX */
+constexpr unsigned kFragmentedPnvm = 32, kMldApi = 110;
+bool parse_pnvm(const std::vector<uint8_t> &raw, uint32_t mac, uint32_t rf,
+                std::vector<PnvmSection> &sections, std::string &error);

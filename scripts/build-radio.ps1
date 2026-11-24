@@ -2,7 +2,7 @@
 # default, -Clang for clang-cl), copies the firmware of every card it knows
 # (iwxradio/src/cards.h: Qu/QuZ hr+jf, cc, so, ty, with their PNVMs) beside it
 # and runs the self-test.
-param([switch]$Clang)
+param([switch]$Clang, [switch]$TestMeteorLake)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\toolchain.ps1"
 $repo = Split-Path $PSScriptRoot -Parent
@@ -27,6 +27,8 @@ foreach ($f in 'iwlwifi-Qu*-68.ucode', 'iwlwifi-cc-a0-68.ucode', 'iwlwifi-so-a0-
 }
 Copy-Item "$repo\third_party\ForbiddenItlwm\iwlwifi-firmware-license" "$fwDest\LICENSE.iwlwifi-firmware" -Force
 
-& "$build\iwx_selftest.exe" $fwDest
+$testDirs = @($fwDest)
+if ($TestMeteorLake) { $testDirs += "$repo\third_party\linux-firmware-mtl" }
+& "$build\iwx_selftest.exe" @testDirs
 if ($LASTEXITCODE -ne 0) { throw 'self-test failed' }
 Get-ChildItem $build -Filter *.exe | Select-Object Name, Length

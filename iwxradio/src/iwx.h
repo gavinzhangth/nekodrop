@@ -287,9 +287,11 @@ private:
   bool _integrated = true;
   std::string _fw_name;
   /* AX210 family */
-  DmaBuf _prph_scratch, _prph_info, _iml_buf, _pnvm_buf;
+  DmaBuf _prph_scratch, _prph_info, _iml_buf, _pnvm_map;
+  std::vector<DmaBuf> _pnvm_buffers;
+  std::vector<PnvmSection> _pnvm_sections;
   std::vector<uint8_t> _pnvm_raw;
-  uint32_t _sku_id[3] = {};
+  std::array<uint32_t, 3> _sku_id{};
   bool _pnvm_done = false;
   /* TFD write pointers run modulo 256 (22000) or 65536 (AX210); the slot is
    * the pointer modulo the ring size. */
