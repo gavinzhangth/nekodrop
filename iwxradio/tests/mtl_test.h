@@ -20,6 +20,8 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
     if (length) std::memcpy(out.data() + pos + 8, body.data(), length);
   };
   std::string error;
+  static_assert(sizeof(iwx_rlc_config_cmd_v2) == 32 && offsetof(iwx_rlc_config_cmd_v2, rx_chain_info) == 4);
+  static_assert(offsetof(iwx_phy_context_cmd, lmac_id) == 16 && offsetof(iwx_phy_context_cmd, rxchain_info) == 20);
   // Prefix fields and lengths from the firmware ABI, with an IMR tail for v6.
   iwx_alive_resp_v5 record{};
   record.status = IWX_ALIVE_STATUS_OK;
@@ -101,6 +103,7 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
           fw.has_capa(kMldApi) && fw.has_capa(kFragmentedPnvm) && fw.has_capa(129) == (api == 89) &&
           fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE) == 6 &&
           fw.cmd_version(IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) == 4 &&
+          fw.cmd_version(IWX_DATA_PATH_GROUP, kRlcConfigCmd) == 2 &&
           fw.cmd_version(IWX_MAC_CONF_GROUP, 8) == 2 &&
           fw.cmd_version(IWX_LONG_GROUP, IWX_MAC_CONTEXT_CMD) == IWX_FW_CMD_VER_UNKNOWN, path.c_str());
   }

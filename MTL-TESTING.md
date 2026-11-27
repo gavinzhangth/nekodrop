@@ -27,6 +27,10 @@
 
 `winawdl_radio.exe --identify-mtl` 是供**另行授权后**使用的诊断入口。它需要已合法绑定的 regproxy，确认物理 PCI ID 后只读取两个固定 CSR，直接退出。诊断退出码 0 仅表示读数成功；随后还要看候选选择结果。不要为了测试此命令运行安装脚本。当前正式 INF 不匹配 MA。若已有该机 Linux 启动日志，读取同一 PCI 设备的原始修订值和完整 loaded firmware 行是优先途径，也无需为采集旧日志重新启动。
 
+## PHY 接口
+
+83/89 的真实命令表同时声明 PHY_CONTEXT v4 与 DATA_PATH/RLC_CONFIG v2。v4 的 rxchain 字段保留为零，ADD/MODIFY 成功后另发 RLC；REMOVE 和失败路径不发。自测核验命令表、32 字节 RLC 消息和字段偏移。Linux `mvm/phy-ctxt.c:iwl_mvm_phy_ctxt_apply` 和 `fw/api/phy-ctxt.h` 是这些布局的依据。旧 v3 继续走原路径。本项无实际换信道结果。
+
 ## 逐级实机验收（待批准）
 
 1. 先核对离线恢复文件及包身份。只读确认原始 CSR_HW_REV、CSR_HW_RF_ID、PCI/subsystem，记录值与候选镜像。A0、未知组合或全一读数在此停止。

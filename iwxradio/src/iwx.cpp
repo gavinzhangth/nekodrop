@@ -1491,7 +1491,12 @@ int IwxDevice::phy_cmd(unsigned phy_id, uint8_t channel, unsigned width_mhz, uin
   const uint32_t lmac = (is_2ghz || !_fw.has_capa(IWX_UCODE_TLV_CAPA_CDB_SUPPORT))
                             ? IWX_LMAC_24G_INDEX
                             : IWX_LMAC_5G_INDEX;
-  if (cmd_version(IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) == 3) {
+  const uint8_t phy_ver = cmd_version(IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD);
+  if (phy_ver == 3 || phy_ver == 4) {
+    if (phy_ver == 4 && cmd_version(IWX_DATA_PATH_GROUP, kRlcConfigCmd) != 2) {
+      _log("PHY_CONTEXT v4: unsupported RLC_CONFIG version");
+      return EINVAL;
+    }
     iwx_phy_context_cmd cmd{};
     cmd.id_and_color = htole32(id);
     cmd.action = htole32(action);
@@ -1500,8 +1505,13 @@ int IwxDevice::phy_cmd(unsigned phy_id, uint8_t channel, unsigned width_mhz, uin
     cmd.ci.channel = htole32(channel);
     cmd.ci.width = width;
     cmd.ci.ctrl_pos = pos;
-    cmd.rxchain_info = htole32(rxchain);
-    return send_cmd(IWX_PHY_CONTEXT_CMD, &cmd, sizeof(cmd), false, nullptr);
+    if (phy_ver == 3) cmd.rxchain_info = htole32(rxchain);
+    const int err = send_cmd(IWX_PHY_CONTEXT_CMD, &cmd, sizeof(cmd), false, nullptr);
+    if (err || phy_ver == 3 || action == IWX_FW_CTXT_ACTION_REMOVE) return err;
+    iwx_rlc_config_cmd_v2 rlc{};
+    rlc.phy_id = htole32(phy_id);
+    rlc.rx_chain_info = htole32(rxchain);
+    return send_cmd(iwx_cmd_id(kRlcConfigCmd, IWX_DATA_PATH_GROUP, 2), &rlc, sizeof(rlc), false, nullptr);
   }
   if (_fw.has_capa(IWX_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS)) {
     iwx_phy_context_cmd_uhb cmd{};
