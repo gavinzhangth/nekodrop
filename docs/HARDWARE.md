@@ -2,7 +2,7 @@
 
 nekodrop drives the Wi-Fi chip itself, from user mode, so every chip family
 needs its own driver. Today that is the Intel 22000 / AX210 family, ported from
-ForbiddenItlwm's `hal_iwx` (see the table in the [README](../README.md#supported-hardware)).
+ForbiddenItlwm's `hal_iwx` (see the table in [Supported cards](CARDS.md#supported-hardware)).
 This note records what it would take to support other cards, and why the first
 step is only better detection in the diagnostic report.
 
@@ -31,7 +31,8 @@ a card or administrator rights.
 |---|---|---|---|
 | Intel Meteor Lake (Ma) | `8086:7E40` `2729` | offline only | The B0/GF profile uses MA API 89 and fragmented PNVM. The MAC step and radio must be confirmed before bring-up. [Porting notes](../PORTING-MTL.md) |
 | Intel QnJ, SnJ | `8086:2720` `2726` | depends on upstream | ForbiddenItlwm ships no QuQnj API 48 or SoSnj API 63 firmware. |
-| Intel Wi-Fi 7: BE200, BE201/BE211 | `8086:272B` `A840` `7740` `E440` … | depends on upstream | ForbiddenItlwm has no Wi-Fi 7 driver. |
+| Intel Wi-Fi 7: BE200, BE201/BE211 | `8086:272B` `A840` `E440` … | depends on upstream | ForbiddenItlwm has no Wi-Fi 7 driver. |
+| **Intel Wi-Fi 6 AX203 on Arrow Lake** (Bz/MLD) | `8086:7740` | **built-in, tested** | Its Bz-hr firmware comes from linux-firmware (fetch-deps); the MLD radio path is shared with the BE200. |
 | Another Intel device ID | `8086:*` | maybe easy | If upstream has firmware for it, adding the ID to `cards.h`, `CardCatalog.cs`, the register proxy's INF and `install.ps1` may be all. The report says *an Intel device ID nekodrop does not know*: please post it. |
 | **Realtek RTL8852CE** | `10EC:C852` | **built-in (on-demand)** | Native dual-binary backend (`nekodrop-radio-rtl.exe`, from winawdl/devourer) is built and offline-tested in CI; awaiting real-hardware confirmation inside nekodrop. See below. |
 | Other Realtek (RTL8852AE/BE, RTL8851BE, RTL8922AE, RTL8821CE/8822CE…) | `10EC:*` | low | No user-mode Windows driver; winawdl's devourer is built only for the 8852C on Windows. |

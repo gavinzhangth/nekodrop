@@ -16,7 +16,7 @@ public sealed class App : Application
     [STAThread]
     public static int Main(string[] args)
     {
-        if (args.Contains("--unregister")) { Shell.Unregister(); return 0; }
+        if (args.Contains("--unregister")) { Shell.Unregister(); try { AppleId.SignOut(); } catch (Exception) { } return 0; }
         // Chosen in the Share sheet: send what was shared, like Explorer's verb.
         if (args.Length == 0 && Shell.SharedFiles() is { Length: > 0 } shared) args = ["--send", .. shared];
         var pipeName = "nekodrop-ui-" + WindowsIdentity.GetCurrent().User?.Value;
@@ -68,11 +68,84 @@ public sealed class App : Application
     public Settings Settings { get; } = Settings.Load();
     public ServiceLink Service { get; } = new();
     public Engine Engine { get; } = new();
+    public MtaEngine Mta { get; } = new();
+    public LocalSendEngine LocalSend { get; } = new();
     readonly Wake _wake = new();
     Forms.NotifyIcon? _tray;
     MainWindow? _window;
+    HistoryWindow? _history;
     readonly Dictionary<string, Request> _requests = [];
-    readonly Dictionary<string, string> _sendTarget = [];
+    readonly Dictionary<string, string> _askSender = [];
+    readonly Dictionary<string, string> _askIcon = [];
+    readonly Dictionary<string, List<string>> _recentBatches = [];
+    readonly Dictionary<string, (string DeviceId, string DeviceName, List<string> Files)> _sendInfo = [];
+    readonly Dictionary<string, (string FromName, List<string> TempPaths)> _relayOrigin = [];
+    /// <summary>Incoming requests from a relay end, and the other end their files go to.</summary>
+    readonly Dictionary<string, RelayEnd> _relayTo = [];
+
+    public List<RelayRule> RelayRules => Relay.Load(Settings.RelayRules);
+    /// <summary>The rules that work now, or none while the relay is off.</summary>
+    public List<RelayRule> WorkingRelayRules => Settings.RelayOn ? Relay.Working(RelayRules, Settings) : [];
+
+    /// <summary>Look for devices of one protocol (wakes Apple devices for AirDrop).</summary>
+    public void LookOn(string protocol)
+    {
+        switch (protocol)
+        {
+            case RelayEnd.Mta: Mta.Look(true); break;
+            case RelayEnd.LocalSend: LocalSend.Look(true); break;
+            default: Service.Wake(); Engine.Look(true); break;
+        }
+    }
+    readonly Dictionary<string, SpeedMeter> _rxSpeed = [];
+    readonly Dictionary<string, SpeedMeter> _txSpeed = [];
+
+    sealed class SpeedMeter
+    {
+        readonly long _startMs;
+        long _lastMs;
+        double _lastBytes;
+        double _smoothedBps;
+        bool _hasRate;
+
+        public SpeedMeter(double initialBytes, long nowMs)
+        {
+            _startMs = nowMs;
+            _lastMs = nowMs;
+            _lastBytes = initialBytes;
+        }
+
+        public double? Sample(double doneBytes, long nowMs)
+        {
+            var dt = nowMs - _lastMs;
+            if (doneBytes > _lastBytes && dt >= 250)
+            {
+                var inst = (doneBytes - _lastBytes) * 1000.0 / dt;
+                _smoothedBps = _hasRate ? _smoothedBps * 0.65 + inst * 0.35 : inst;
+                _hasRate = true;
+                _lastBytes = doneBytes;
+                _lastMs = nowMs;
+            }
+            if (_hasRate) return _smoothedBps;
+            var totalDt = nowMs - _startMs;
+            return doneBytes > 0 && totalDt >= 250 ? doneBytes * 1000.0 / totalDt : null;
+        }
+    }
+
+    static string? UpdateSpeed(Dictionary<string, SpeedMeter> map, string id, double doneBytes)
+    {
+        var now = Environment.TickCount64;
+        if (!map.TryGetValue(id, out var meter))
+        {
+            meter = new SpeedMeter(doneBytes, now);
+            map[id] = meter;
+        }
+        var bps = meter.Sample(doneBytes, now);
+        if (bps is null || bps.Value < 1024) return null;
+        return bps.Value >= 1024 * 1024
+            ? $"{bps.Value / (1024.0 * 1024.0):0.0} MB/s"
+            : $"{bps.Value / 1024.0:0.0} KB/s";
+    }
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -80,6 +153,7 @@ public sealed class App : Application
         L.Use(Settings.Language);
         var snap = Array.IndexOf(_startArgs, "--snapshot");
         if (snap >= 0 && snap + 1 < _startArgs.Length) { Snapshot(_startArgs[snap + 1]); return; }
+        foreach (var rec in TransferHistory.Load()) Model.History.Add(rec);
         Shell.SetIdentity();
         try { Shell.Register(Settings.StartWithWindows); } catch (Exception) { }
         ApplyTheme();
@@ -95,17 +169,44 @@ public sealed class App : Application
             Model.RadioOn = false;
         });
         Model.Allow = Settings.Discoverable;
+        Model.MtaOn = Settings.MtaOn;
+        Model.RelayOn = Settings.RelayOn;
         Service.Start();
         Engine.Event += o => Dispatcher.BeginInvoke(() => OnEngine(o));
         Engine.Event += o => EngineLog(o.ToJsonString());
         Engine.Log += EngineLog;
+        Mta.Event += o => Dispatcher.BeginInvoke(() => OnEngine(o));
+        Mta.Event += o =>
+        {
+            var ev = (string?)o["event"];
+            if (ev == "incoming" || (ev == "send" && (string?)o["state"] == "sending")) return;
+            EngineLog(o.ToJsonString());
+        };
+        Mta.Log += EngineLog;
+        LocalSend.Event += o => Dispatcher.BeginInvoke(() => OnEngine(o));
+        LocalSend.Event += o =>
+        {
+            var ev = (string?)o["event"];
+            if (ev == "incoming" || (ev == "send" && (string?)o["state"] == "sending")) return;
+            EngineLog(o.ToJsonString());
+        };
+        LocalSend.Log += EngineLog;
+        Model.LocalSendOn = Settings.LocalSendOn;
+        Mta.IncomingHandshake += () => Dispatcher.BeginInvoke(() =>
+        {
+            /* An Android phone starts a transfer: if it may be a relay end, wake the other end's protocol early. */
+            foreach (var protocol in WorkingRelayRules.Where(r => r.From.Protocol == RelayEnd.Mta).Select(r => r.To.Protocol).Distinct())
+                LookOn(protocol);
+        });
+        Mta.Apply(Settings);
+        LocalSend.Apply(Settings);
         if (Settings.Discoverable) StartEngine();
         _wake.AirDropNearby += () => Dispatcher.BeginInvoke(() =>
         {
             // effectiveMode (0.1.36+): a card that runs on demand although Concurrent is
             // chosen (RTL8852CE) was never woken by a nearby iPhone (#32).
             var mode = (string?)Service.Last?["effectiveMode"] ?? (string?)Service.Last?["mode"];
-            if (mode == "ondemand") Service.Wake();
+            if (mode == "ondemand") Service.Wake(fromBle: true);
         });
         _wake.Start();
         var watchdog = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
@@ -293,14 +394,16 @@ public sealed class App : Application
         Model.Update = "0.1.40";
         Motion.ForceOn = true;
         Model.Devices.Add(new Device { Id = "a", Name = "iPhone", Model = "iPhone15,2" });
-        Model.Devices.Add(new Device { Id = "b", Name = "MacBook Air", Model = "Mac14,2", Busy = true, Progress = 0.42, State = "sending", Status = L.F("send.sending", 0.42) });
+        Model.Devices.Add(new Device { Id = "b", Name = "MacBook Air", Model = "Mac14,2", Busy = true, Progress = 0.42, State = "sending", Status = $"{L.F("send.sending", 0.42)} · 48.5 MB/s" });
         Model.Devices.Add(new Device { Id = "c", Name = "iPad Pro", Model = "iPad14,5", State = "sent", Status = L.T("send.sent") });
         Model.Devices.Add(new Device { Id = "d", Name = "iPhone 15 Pro Max", Model = "iPhone16,2", State = "declined", Status = L.T("send.declined") });
         var asking = new Request { Id = "r", Sender = "iPhone", Model = "iPhone15,2", What = L.F("what.photos", 3) };
         Model.Requests.Add(asking);
         Model.Devices[0].Ask = asking; // the bubble under its icon
-        Model.ReceivedFiles.Add(new Received { Name = "IMG_0042.HEIC", Path = "", From = "iPhone" });
-        Model.ReceivedFiles.Add(new Received { Name = L.F("what.videos", 1), Path = "", From = "MacBook Air", Failed = true });
+        Model.History.Add(new TransferRecord { Direction = "received", Name = "IMG_0042.jpg", Paths = [@"C:\Users\me\Downloads\nekodrop\IMG_0042.jpg"], Peer = "iPhone", LivePhoto = true, Bytes = 3_420_000 });
+        Model.History.Add(new TransferRecord { Direction = "received", Name = "b23.tv/BV1xx411c7mD", Url = "https://b23.tv/BV1xx411c7mD", Peer = "iPhone" });
+        Model.History.Add(new TransferRecord { Direction = "received", Name = L.F("what.videos", 1), Peer = "MacBook Air", Status = "failed" });
+        Model.History.Add(new TransferRecord { Direction = "sent", Name = "Plan.pdf", Paths = [@"C:\Users\me\Documents\Plan.pdf"], Peer = "iPad Pro", Bytes = 1_240_000 });
         Model.Files.Add(@"C:\Users\me\Pictures\IMG_2048.HEIC");
         Model.Files.Add(@"C:\Users\me\Documents\Plan.pdf");
         var wifiState = new JsonObject
@@ -322,17 +425,37 @@ public sealed class App : Application
         var windows = new (string Name, Func<Window> Make, double Height)[]
         {
             ("send", () => new SendWindow(), 0),
+            ("warning", () => new WarningWindow(L.T("send.folderTitle"), L.F("send.folderLead", "规则"), L.T("send.unsupportedType")), 0),
             ("main", () => Main("ready"), 1000),
             ("main-list", () => { Settings.DeviceView = "list"; return Main("ready"); }, 1000),
             ("settings-general", () => new SettingsWindow("general"), 0),
             ("settings-network", () => new SettingsWindow("network"), 0),
             ("settings-appleid", () => new SettingsWindow("appleid"), 0),
+            ("settings-mta", () =>
+            {
+                Settings.MtaOn = true;
+                Settings.RelayOn = true;
+                // Sample rules: two sources to one Android phone, and the phone back to the iPhone.
+                var iphone = new RelayEnd(RelayEnd.AirDrop, "Zhe’s iPhone", "Zhe’s iPhone");
+                var ipad = new RelayEnd(RelayEnd.AirDrop, "iPad", "iPad");
+                var phone = new RelayEnd(RelayEnd.Mta, "OnePlus 12", "OnePlus 12");
+                Settings.RelayRules = Relay.Save([new RelayRule(iphone, phone), new RelayRule(ipad, phone), new RelayRule(phone, iphone)]);
+                return new SettingsWindow("mta");
+            }, 0),
+            ("settings-mta-empty", () =>
+            {
+                Settings.MtaOn = true;
+                Settings.RelayOn = true;
+                Settings.RelayRules = [];
+                return new SettingsWindow("mta");
+            }, 0),
             ("settings-hardware", () => new SettingsWindow("hardware"), 0),
             ("settings-updates", () => new SettingsWindow("updates"), 0),
+            ("history", () => new HistoryWindow(), 0),
             ("wifi", () => { var w = new WifiWindow(); w.Render(wifiState); return w; }, 0),
             ("wifi-windows", () => { var w = new WifiWindow(); wifiState["mode"] = "ondemand"; w.Render(wifiState); return w; }, 0),
             ("tray", () => { var m = new TrayMenu(); m.Loaded += (_, _) => m.OpenModes(); return m; }, 0),
-            ("main-receiving", () => { Settings.DeviceView = "radar"; asking.Receiving = true; asking.Progress = 0.6; return Main("ready"); }, 0),
+            ("main-receiving", () => { Settings.DeviceView = "radar"; asking.Receiving = true; asking.Progress = 0.6; asking.Status = $"{L.F("req.receivingPct", 0.6)} · 46.2 MB/s"; return Main("ready"); }, 0),
             ("main-done", () => { asking.Receiving = false; var w = Main("ready"); w.Loaded += (_, _) => Dispatcher.BeginInvoke(Model.RaiseStored); return w; }, 0),
             ("main-empty", () => { Settings.DeviceView = "radar"; Model.Devices.Clear(); Model.Requests.Clear(); return Main("ready"); }, 0),
             ("main-starting", () => Main("starting"), 0),
@@ -363,6 +486,8 @@ public sealed class App : Application
             var height = tall > 0 ? tall : root.ActualHeight;
             if (tall > 0)
             {
+                w.Height = tall;
+                w.UpdateLayout();
                 root.Measure(new Size(width, height));
                 root.Arrange(new Rect(0, 0, width, height));
                 root.UpdateLayout();
@@ -401,7 +526,7 @@ public sealed class App : Application
         var phone = new Device { Id = "p", Name = "iPhone", Model = "iPhone15,2" };
         Model.Devices.Add(phone);
         Model.Devices.Add(mac);
-        var ask = new Request { Id = "q", Sender = "iPhone", Model = "iPhone15,2", What = L.F("what.photos", 3), Receiving = true, Progress = 0.4 };
+        var ask = new Request { Id = "q", Sender = "iPhone", Model = "iPhone15,2", What = L.F("what.photos", 3), Receiving = true, Progress = 0.4, Status = L.F("req.receivingPct", 0.4) };
         Model.Requests.Add(ask);
         phone.Ask = ask;
         Model.Air = "ready";
@@ -501,6 +626,8 @@ public sealed class App : Application
         if (_send.WindowState == WindowState.Minimized) _send.WindowState = WindowState.Normal;
         _send.Activate();
         Engine.Look(true);
+        Mta.Look(true);
+        LocalSend.Look(true);
     }
 
     ResourceDictionary? _styles;
@@ -523,6 +650,39 @@ public sealed class App : Application
         _settings.Closed += (s, _) => { if (_settings == s) _settings = null; };
         _settings.Show();
         _settings.Activate();
+    }
+
+    public void ShowHistory()
+    {
+        if (_history is null)
+        {
+            var w = new HistoryWindow();
+            w.Closed += (s, _) => { if (_history == s) _history = null; };
+            _history = w;
+        }
+        _history.Show();
+        if (_history.WindowState == WindowState.Minimized) _history.WindowState = WindowState.Normal;
+        _history.Activate();
+    }
+
+    public void AddHistory(TransferRecord record)
+    {
+        Model.History.Insert(0, record);
+        while (Model.History.Count > TransferHistory.MaxEntries)
+            Model.History.RemoveAt(Model.History.Count - 1);
+        TransferHistory.Save(Model.History);
+    }
+
+    public void RemoveHistory(TransferRecord record)
+    {
+        if (Model.History.Remove(record))
+            TransferHistory.Save(Model.History);
+    }
+
+    public void ClearHistory()
+    {
+        Model.History.Clear();
+        TransferHistory.Save(Model.History);
     }
 
     /// <summary>Starts NekoDropService (Windows asks for administrator rights).</summary>
@@ -622,8 +782,37 @@ public sealed class App : Application
         Model.Allow = on;
         Settings.Discoverable = on;
         Settings.Save();
+        Mta.Apply(Settings);
+        LocalSend.Apply(Settings);
         if (on) { StartEngine(); Service.Wake(); }
         else Engine.Dispose();
+    }
+
+    public void ApplyMta()
+    {
+        Model.MtaOn = Settings.MtaOn;
+        Model.RelayOn = Settings.RelayOn;
+        Mta.Apply(Settings);
+        if (Settings.MtaOn && (_send is not null || _window is { IsVisible: true })) Mta.Look(true);
+        Model.LocalSendOn = Settings.LocalSendOn;
+        LocalSend.Apply(Settings);
+        if (Settings.LocalSendOn && (_send is not null || _window is { IsVisible: true })) LocalSend.Look(true);
+    }
+
+    public void SetRelay(bool on)
+    {
+        Settings.RelayOn = on;
+        Settings.Save();
+        Model.RelayOn = Settings.RelayOn;
+        if (on && WorkingRelayRules.Count == 0) EngineLog("relay: on, but no rule can work yet");
+    }
+
+    public void SetAutoAccept(string mode)
+    {
+        Settings.AutoAcceptMode = mode is "everyone" or "contacts" ? mode : "off";
+        Settings.Ask = Settings.AutoAcceptMode != "everyone";
+        Settings.Save();
+        Engine.Apply(Settings);
     }
 
     public void ShowWindow()
@@ -646,6 +835,8 @@ public sealed class App : Application
         if (opening) _window.Reveal();
         _lookTimer?.Stop();
         Engine.Look(true);
+        Mta.Look(true);
+        LocalSend.Look(true);
     }
 
     public void WindowClosed() { if (_send is null) StopLookingLater(); }
@@ -658,7 +849,7 @@ public sealed class App : Application
     /// progress and its outcome are all still there when the panel opens again.
     /// Looking wakes every Apple device nearby, so it does stop in the end.
     /// </summary>
-    void StopLookingLater()
+    public void StopLookingLater()
     {
         _lookTimer?.Stop();
         _lookTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(90) };
@@ -668,6 +859,8 @@ public sealed class App : Application
             if (Model.Devices.Any(d => d.Busy) || Model.Requests.Count > 0) return; // check again in 90 s
             _lookTimer.Stop();
             Engine.Look(false);
+            Mta.Look(false);
+            LocalSend.Look(false);
         };
         _lookTimer.Start();
     }
@@ -675,6 +868,8 @@ public sealed class App : Application
     void Quit()
     {
         _wake.Dispose();
+        Mta.Dispose();
+        LocalSend.Dispose();
         Engine.Dispose();
         Service.Dispose();
         if (_tray is not null) _tray.Visible = false;
@@ -738,7 +933,17 @@ public sealed class App : Application
         {
             case "answer":
                 var id = q["id"] ?? "";
-                Answer(id, q["accept"] == "1");
+                var accept = q["accept"] == "1";
+                if (accept && q["always"] == "1" && _requests.TryGetValue(id, out var req))
+                {
+                    var key = $"{req.Sender}|{req.Model}";
+                    if (!Settings.AlwaysAccept.Contains(key))
+                    {
+                        Settings.AlwaysAccept.Add(key);
+                        Settings.Save();
+                    }
+                }
+                Answer(id, accept);
                 break;
             case "update":
                 _ = InstallUpdate();
@@ -746,6 +951,44 @@ public sealed class App : Application
             case "folder":
                 var path = q["path"];
                 if (path is not null && Directory.Exists(path)) Process.Start("explorer.exe", $"\"{path}\"");
+                break;
+            case "copy":
+            {
+                var recId = q["id"];
+                var batchId = q["batch"];
+                var filePath = q["path"];
+                bool ok;
+                string label, error;
+                if (!string.IsNullOrEmpty(batchId) && _recentBatches.TryGetValue(batchId, out var batchPaths))
+                {
+                    ok = MediaHelper.CopyToClipboard(batchPaths, null, out label, out error);
+                }
+                else if (!string.IsNullOrEmpty(recId) && Model.History.FirstOrDefault(r => r.Id == recId) is { } rec)
+                {
+                    ok = MediaHelper.CopyToClipboard(rec.Paths, rec.Url, out label, out error);
+                }
+                else if (!string.IsNullOrEmpty(filePath) && MediaHelper.IsInsideFolder(filePath, Settings.SaveFolder))
+                {
+                    ok = MediaHelper.CopyToClipboard([filePath], null, out label, out error);
+                }
+                else
+                {
+                    EngineLog("ui: refused copy activation outside history/save folder");
+                    break;
+                }
+                if (ok) Shell.CopiedToast(L.T("clip.copiedTitle"), L.F("clip.copied", label));
+                else Shell.CopiedToast(L.T("clip.failedTitle"), error);
+                break;
+            }
+            case "openurl":
+            {
+                var recId = q["id"];
+                if (!string.IsNullOrEmpty(recId) && Model.History.FirstOrDefault(r => r.Id == recId) is { IsLink: true } rec)
+                    MediaHelper.OpenUrl(rec.Url);
+                break;
+            }
+            case "history":
+                ShowHistory();
                 break;
             default:
                 ShowWindow();
@@ -779,13 +1022,13 @@ public sealed class App : Application
     public async Task<Updater.Release?> CheckForUpdate(bool asked) => (await CheckForUpdateDetailed(asked)).Release;
 
     /// <summary>Downloads, verifies and runs the installer of the release found. Returns "" or why not.</summary>
-    public async Task<string> InstallUpdate(IProgress<int>? progress = null)
+    public async Task<string> InstallUpdate(IProgress<Updater.DownloadProgress>? progress = null)
     {
         var r = _update ?? await CheckForUpdate(true);
         if (r is null) return L.T("update.none");
         try
         {
-            var why = await Updater.Install(r, progress, Settings.DeleteInstallerAfterInstall);
+            var why = await Updater.Install(r, progress, Settings.DeleteInstallerAfterInstall, Settings.UpdateLaunch == "window");
             if (why != "") Shell.DoneToast("update", L.T("update.failed"), why, null);
             return why;
         }
@@ -798,7 +1041,9 @@ public sealed class App : Application
 
     public void Answer(string id, bool accept)
     {
-        Engine.Answer(id, accept);
+        if (MtaEngine.IsMtaRequest(id)) Mta.Answer(id, accept);
+        else if (LocalSendEngine.IsRequest(id)) LocalSend.Answer(id, accept);
+        else Engine.Answer(id, accept);
         if (_requests.TryGetValue(id, out var r))
         {
             r.Status = accept ? L.T("req.receiving") : L.T("req.declined");
@@ -813,8 +1058,9 @@ public sealed class App : Application
     /// </summary>
     void AttachAsk(Request r)
     {
-        var d = Model.Devices.FirstOrDefault(x => string.Equals(x.Name, r.Sender, StringComparison.OrdinalIgnoreCase) && x.Ask is null);
-        if (d is null) Model.Devices.Add(d = new Device { Id = "ask:" + r.Id, Name = r.Sender, Model = r.Model, ForAsk = true });
+        var protocol = MtaEngine.IsMtaRequest(r.Id) ? "mta2" : LocalSendEngine.IsRequest(r.Id) ? LocalSendEngine.ProtocolName : "airdrop";
+        var d = Model.Devices.FirstOrDefault(x => x.Protocol == protocol && string.Equals(x.Name, r.Sender, StringComparison.OrdinalIgnoreCase) && x.Ask is null);
+        if (d is null) Model.Devices.Add(d = new Device { Id = "ask:" + r.Id, Name = r.Sender, Model = r.Model, Protocol = protocol, ForAsk = true });
         d.Ask = r;
     }
 
@@ -829,14 +1075,40 @@ public sealed class App : Application
     public void SendTo(Device d)
     {
         if (Model.Files.Count == 0) return;
+        var files = Model.Files.ToList();
+        if (SendRules.Check(files) is { } problem)
+        {
+            ShowSendError(problem);
+            return;
+        }
+        SendFilesToDevice(d, files);
+    }
+
+    void SendFilesToDevice(Device d, List<string> files, (string FromName, List<string> TempPaths)? relayMeta = null)
+    {
         var id = Guid.NewGuid().ToString("N")[..12];
-        _sendTarget[id] = d.Id;
+        _sendInfo[id] = (d.Id, d.Name, files);
+        if (relayMeta is { } meta) _relayOrigin[id] = meta;
         d.Busy = true;
         d.State = "asking";
         d.Status = L.T("send.asking");
         d.Progress = 0;
         Service.Touch();
-        Engine.SendFiles(id, d.Id, Model.Files.ToList());
+        if (MtaEngine.IsMtaPeer(d.Id)) Mta.SendFiles(id, d.Id, files);
+        else if (LocalSendEngine.IsPeer(d.Id)) LocalSend.SendFiles(id, d.Id, files);
+        else Engine.SendFiles(id, d.Id, files);
+    }
+
+    /// <summary>
+    /// A file that cannot be sent gets the app's own warning card, with the
+    /// reason and the accepted object type, instead of a Win32 message box or
+    /// a bare "发送失败 · not_a_file" status.
+    /// </summary>
+    static void ShowSendError(SendProblem problem)
+    {
+        var owner = Current.Windows.OfType<Window>().FirstOrDefault(w => w.IsActive)
+                 ?? Current.Windows.OfType<Window>().FirstOrDefault(w => w.IsVisible);
+        WarningWindow.Show(owner, problem);
     }
 
     string _lastRadio = "", _lastWifi = "";
@@ -917,10 +1189,21 @@ public sealed class App : Application
             "error" => L.T("status.error"),
             _ => mode == "off" ? L.T("status.off") : L.T("status.standby"),
         };
+        var fallback = (string?)o["concurrentFallback"] ?? "";
         Model.Detail = radio == "error" ? (string?)o["detail"] ?? "" :
+            fallback != "" ? L.F("wifi.fallback", UnsupportedNetworkText(fallback)) :
             wifi == "" ? "" : wifi.StartsWith("unsupported") ? "Wi-Fi：" + wifi[13..] : "Wi-Fi：" + WifiText(wifi);
         if (_tray is not null) _tray.Text = "nekodrop — " + NekoDrop.MainWindow.Status(Model.Air).Label;
     }
+
+    /// <summary>Why nekodrop's station cannot join a network (#97), from the radio's reason code.</summary>
+    public static string UnsupportedNetworkText(string code) => code switch
+    {
+        "tkip-group" => L.T("wifi.unsupported.tkipGroup"),
+        "no-ccmp" => L.T("wifi.unsupported.tkip"),
+        "wep-or-wpa" => L.T("wifi.unsupported.wep"),
+        _ => code,
+    };
 
     static string WifiText(string s) => s switch
     {
@@ -941,7 +1224,8 @@ public sealed class App : Application
                  * moves channel and re-creates awdl0) knows no peers and is not
                  * looking: the old one's devices go, and an open window looks
                  * again (#9: the send window stayed empty after a move to 149). */
-                foreach (var stale in Model.Devices.Where(x => !x.Busy).ToList()) Model.Devices.Remove(stale);
+                foreach (var stale in Model.Devices.Where(x => !x.Busy && x.Protocol == "airdrop").ToList()) Model.Devices.Remove(stale);
+                Model.DiscoveryBeaconUnavailable = false;
                 if (_send is not null || _window is { IsVisible: true }) Engine.Look(true);
                 break;
             case "receiving":
@@ -954,11 +1238,12 @@ public sealed class App : Application
                 if (d is null) Model.Devices.Add(d = new Device { Id = id });
                 d.Name = (string?)o["name"] ?? L.T("dev.apple");
                 d.Model = (string?)o["model"] ?? "";
+                d.Protocol = (string?)o["protocol"] ?? (MtaEngine.IsMtaPeer(id) ? "mta2" : LocalSendEngine.IsPeer(id) ? LocalSendEngine.ProtocolName : "airdrop");
                 break;
             }
             case "peer_gone":
                 var gone = Model.Devices.FirstOrDefault(x => x.Id == id);
-                if (gone is not null && !gone.Busy) Model.Devices.Remove(gone);
+                if (gone is not null && !gone.Busy && gone.Ask is null) Model.Devices.Remove(gone);
                 break;
             case "asked":
             {
@@ -966,7 +1251,14 @@ public sealed class App : Application
                 var sender = (string?)o["sender"] ?? L.T("dev.someone");
                 var model = (string?)o["model"] ?? "";
                 var files = o["files"] as JsonArray;
-                var what = Describe(files);
+                var linkCount = (int?)o["links"] ?? 0;
+                var urls = o["urls"] as JsonArray;
+                var waits = (bool?)o["waits"] ?? true;
+                var isContact = (bool?)o["contact"] == true;
+                var preview = MediaHelper.PrepareToastPreview((string?)o["icon"]);
+                var what = Describe(files, linkCount, urls);
+                _askSender[id] = sender;
+                if (!string.IsNullOrEmpty(preview)) _askIcon[id] = preview;
                 var key = $"{sender}|{model}";
                 // Remembered for Settings > Always accept from > Add (#45).
                 if (Settings.RecentSenders.FirstOrDefault() != key)
@@ -976,86 +1268,237 @@ public sealed class App : Application
                     if (Settings.RecentSenders.Count > 8) Settings.RecentSenders.RemoveRange(8, Settings.RecentSenders.Count - 8);
                     Settings.Save();
                 }
-                if (Settings.AlwaysAccept.Contains(key)) { Engine.Answer(id, true); break; }
-                var r = new Request { Id = id, Sender = sender, Model = model, What = what };
+                /* Relay: only the two chosen devices; anyone else is a normal receive. */
+                var relayTo = Relay.TargetFor(WorkingRelayRules, Relay.ProtocolOf(id), (string?)o["peer"], sender);
+                if (relayTo is not null)
+                {
+                    _relayTo[id] = relayTo;
+                    EngineLog($"relay: a rule sends {sender}'s files on to {relayTo.Label}");
+                }
+                var autoAccept = !waits ||
+                                 relayTo is not null ||
+                                 Settings.AutoAcceptMode == "everyone" ||
+                                 (Settings.AutoAcceptMode == "contacts" && isContact) ||
+                                 Settings.AlwaysAccept.Contains(key);
+                var r = new Request
+                {
+                    Id = id,
+                    Sender = sender,
+                    Model = model,
+                    What = what,
+                    Receiving = autoAccept,
+                    Status = autoAccept ? L.T("req.receiving") : L.T("req.waiting"),
+                };
                 _requests[id] = r;
                 Model.Requests.Insert(0, r);
                 AttachAsk(r);
-                Shell.AskToast(id, sender, what);
+                if (autoAccept)
+                {
+                    // Relay: find the other end while the sender is still uploading.
+                    if (relayTo is not null) LookOn(relayTo.Protocol);
+                    if (waits)
+                    {
+                        if (MtaEngine.IsMtaRequest(id)) Mta.Answer(id, true);
+                        else if (LocalSendEngine.IsRequest(id)) LocalSend.Answer(id, true);
+                        else Engine.Answer(id, true);
+                    }
+                }
+                else
+                {
+                    Shell.AskToast(id, sender, what, preview);
+                }
                 break;
             }
             case "incoming":
-                if (_requests.TryGetValue(id, out var inc))
+                if (!_requests.TryGetValue(id, out var inc))
                 {
-                    var total = (double?)o["total"] ?? 0;
-                    inc.Progress = total > 0 ? ((double?)o["done"] ?? 0) / total : 0;
-                    inc.Status = L.T("req.receiving");
-                    inc.Receiving = true;
+                    inc = new Request
+                    {
+                        Id = id,
+                        Sender = _askSender.GetValueOrDefault(id, L.T("dev.someone")),
+                        Model = "",
+                        What = L.T("what.some"),
+                        Receiving = true,
+                        Status = L.T("req.receiving"),
+                    };
+                    _requests[id] = inc;
+                    Model.Requests.Insert(0, inc);
+                    AttachAsk(inc);
                 }
+                var incDone = Num(o["done"]);
+                var incTotal = Num(o["total"]);
+                inc.Progress = incTotal > 0 ? Math.Clamp(incDone / incTotal, 0, 1) : 0;
+                var rxBase = incTotal > 0 ? L.F("req.receivingPct", inc.Progress) : L.T("req.receiving");
+                var rxRate = Settings.ShowTransferSpeed ? UpdateSpeed(_rxSpeed, id, incDone) : null;
+                inc.Status = rxRate is not null ? $"{rxBase} · {rxRate}" : rxBase;
+                inc.Receiving = true;
                 Service.Touch();
                 break;
             case "stored":
             {
+                _rxSpeed.Remove(id);
                 var folder = (string?)o["folder"] ?? Settings.SaveFolder;
-                var from = _requests.TryGetValue(id, out var st) ? st.Sender : "AirDrop";
+                var from = _requests.TryGetValue(id, out var st) ? st.Sender : _askSender.GetValueOrDefault(id, "AirDrop");
+                var askIcon = _askIcon.GetValueOrDefault(id);
+                _askSender.Remove(id);
+                _askIcon.Remove(id);
                 if (st is not null) { _requests.Remove(id); Model.Requests.Remove(st); DetachAsk(st); }
-                if (o["files"] is JsonArray stored)
+                var names = new List<string>();
+                if ((o["names"] as JsonArray ?? o["files"] as JsonArray) is { } stored)
                     foreach (var f in stored)
                     {
                         var name = f is JsonObject fo ? (string?)fo["name"] ?? "" : (string?)f ?? "";
-                        Model.ReceivedFiles.Insert(0, new Received { Name = name, Path = Path.Combine(folder, name), From = from });
+                        if (!string.IsNullOrEmpty(name)) names.Add(name);
                     }
-                Model.RaiseStored();
-                Shell.DoneToast(id, L.F("done.received", from), L.F("done.savedTo", folder), folder);
+                var livePairs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var pairedMovies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (o["live"] is JsonArray liveArr)
+                    foreach (var entry in liveArr)
+                        if (entry is JsonArray pair && pair.Count >= 2 &&
+                            (string?)pair[0] is { Length: > 0 } still && (string?)pair[1] is { Length: > 0 } mov)
+                        {
+                            livePairs[still] = mov;
+                            pairedMovies.Add(mov);
+                        }
+                // Also pair same-stem still + .mov/.mp4 within the same transfer if engine didn't tag .pvt.
+                foreach (var n in names)
+                {
+                    if (!MediaHelper.IsImage(n) || livePairs.ContainsKey(n)) continue;
+                    var stem = Path.GetFileNameWithoutExtension(n);
+                    var mov = names.FirstOrDefault(m => MediaHelper.IsMotion(m) &&
+                                                        string.Equals(Path.GetFileNameWithoutExtension(m), stem, StringComparison.OrdinalIgnoreCase));
+                    if (mov is not null && pairedMovies.Add(mov)) livePairs[n] = mov;
+                }
+                _ = HandleStoredAsync(id, from, folder, names, livePairs, pairedMovies, askIcon, _relayTo.Remove(id, out var relayEnd) ? relayEnd : null);
                 break;
             }
             case "lost":
+                _relayTo.Remove(id);
+                _rxSpeed.Remove(id);
+                _askSender.Remove(id);
+                _askIcon.Remove(id);
                 if (_requests.Remove(id, out var lost))
                 {
                     Model.Requests.Remove(lost);
                     DetachAsk(lost);
-                    Model.ReceivedFiles.Insert(0, new Received { Name = lost.What, Path = "", From = lost.Sender, Failed = true });
-                    Shell.DoneToast(id, L.F("done.lost", lost.Sender), (string?)o["reason"] ?? "", null);
+                    var reason = (string?)o["reason"] ?? "";
+                    AddHistory(new TransferRecord
+                    {
+                        Direction = "received",
+                        Peer = lost.Sender,
+                        Name = lost.What,
+                        Status = "failed",
+                        Error = reason,
+                    });
+                    Shell.DoneToast(id, L.F("done.lost", lost.Sender), reason, null);
                 }
                 break;
             case "send":
             {
-                var target = _sendTarget.GetValueOrDefault(id);
-                var d = Model.Devices.FirstOrDefault(x => x.Id == target);
-                if (d is null) break;
+                if (!_sendInfo.TryGetValue(id, out var info)) break;
+                var d = Model.Devices.FirstOrDefault(x => x.Id == info.DeviceId);
                 var state = (string?)o["state"];
-                d.State = state is "done" ? "sent" : state ?? "";
-                var total = (double?)o["total"] ?? 0;
-                var done = (double?)o["done"] ?? (double?)o["sent"] ?? 0;
-                d.Progress = total > 0 ? done / total : d.Progress;
-                d.Status = state switch
+                var reason = (string?)o["reason"] ?? "";
+                var failure = state == "failed" ? SendRules.FailureStatus(reason, info.Files) : "";
+                if (d is not null)
                 {
-                    "asking" => L.T("send.asking"),
-                    "sending" => L.F("send.sending", d.Progress),
-                    "sent" or "done" => L.T("send.sent"),
-                    "declined" => L.T("send.declined"),
-                    "failed" => L.T("send.failed") + ((string?)o["reason"] ?? ""),
-                    _ => state ?? "",
-                };
+                    d.State = state is "done" ? "sent" : state ?? "";
+                    var total = Num(o["total"]);
+                    var done = o["done"] is not null ? Num(o["done"]) : Num(o["sent"]);
+                    d.Progress = total > 0 ? done / total : d.Progress;
+                    var txRate = state == "sending" && Settings.ShowTransferSpeed ? UpdateSpeed(_txSpeed, id, done) : null;
+                    d.Status = state switch
+                    {
+                        "asking" => L.T("send.asking"),
+                        "sending" => txRate is not null ? $"{L.F("send.sending", d.Progress)} · {txRate}" : L.F("send.sending", d.Progress),
+                        "sent" or "done" => L.T("send.sent"),
+                        "declined" => L.T("send.declined"),
+                        "failed" => L.T("send.failed") + failure,
+                        _ => state ?? "",
+                    };
+                }
                 if (state is "sent" or "done" or "declined" or "failed")
                 {
-                    d.Busy = false;
-                    // A device that took the files is ready for more a moment later.
-                    if (state is "sent" or "done")
-                        _ = Task.Delay(TimeSpan.FromSeconds(3.5)).ContinueWith(_ => Dispatcher.BeginInvoke(() =>
+                    _txSpeed.Remove(id);
+                    _sendInfo.Remove(id);
+                    if (d is not null)
+                    {
+                        d.Busy = false;
+                        // A device that took the files is ready for more a moment later.
+                        if (state is "sent" or "done")
+                            _ = Task.Delay(TimeSpan.FromSeconds(3.5)).ContinueWith(_ => Dispatcher.BeginInvoke(() =>
+                            {
+                                if (d.State != "sent") return;
+                                d.State = "";
+                                d.Progress = 0;
+                                d.Status = L.T("dev.ready");
+                            }));
+                    }
+                    if (state is "sent" or "done" && _sendInfo.Count == 0 && _requests.Count == 0) Service.TransferDone();
+                    var firstName = info.Files.Count > 0 ? SendRules.Name(info.Files[0]) : L.T("what.some");
+                    var summary = info.Files.Count <= 1 ? firstName : L.F("send.summary", firstName, info.Files.Count, info.Files.Count - 1);
+                    var failureDetail = state == "failed" ? SendRules.FailureDetail(reason, info.Files) : "";
+                    var targetName = d?.Name ?? info.DeviceName;
+                    AddHistory(new TransferRecord
+                    {
+                        Direction = "sent",
+                        Peer = targetName,
+                        Name = summary,
+                        Paths = [.. info.Files],
+                        Bytes = MediaHelper.SumBytes(info.Files),
+                        Status = state is "sent" or "done" ? "done" : state,
+                        Error = failureDetail,
+                    });
+                    if (_relayOrigin.Remove(id, out var relay))
+                    {
+                        if (state is "sent" or "done")
                         {
-                            if (d.State != "sent") return;
-                            d.State = "";
-                            d.Progress = 0;
-                            d.Status = L.T("dev.ready");
-                        }));
-                    if (state is "sent" or "done") Shell.DoneToast(id, L.F("done.sent", d.Name), L.F("done.items", Model.Files.Count), null);
+                            if (!Settings.MtaRelayKeepLocal)
+                            {
+                                foreach (var p in relay.TempPaths)
+                                {
+                                    try
+                                    {
+                                        if (MediaHelper.IsInsideFolder(p, Settings.SaveFolder) && File.Exists(p))
+                                            File.Delete(p);
+                                    }
+                                    catch (Exception) { }
+                                }
+                            }
+                            Shell.DoneToast(
+                                id,
+                                L.F("mta.relay.doneTitle", relay.FromName, targetName),
+                                Settings.MtaRelayKeepLocal ? L.F("mta.relay.doneKept", summary) : L.F("mta.relay.doneClean", summary),
+                                Settings.MtaRelayKeepLocal ? Settings.SaveFolder : null);
+                        }
+                        else
+                        {
+                            var why = failureDetail.Length > 0 ? failureDetail : L.T(state == "declined" ? "send.declined" : "send.failed");
+                            Shell.DoneToast(
+                                id,
+                                L.F("mta.relay.failedTitle", relay.FromName),
+                                L.F("mta.relay.keptLocal", why),
+                                Settings.SaveFolder);
+                        }
+                    }
+                    else if (state is "sent" or "done") Shell.DoneToast(id, L.F("done.sent", targetName), summary, null);
+                    else if (state == "failed")
+                    {
+                        // A path can become a folder, or vanish, after the
+                        // preflight check (another drop, Explorer rename, a
+                        // package being opened): explain it the same way.
+                        if (SendRules.FromEngine(reason, info.Files) is { } problem)
+                            ShowSendError(problem);
+                        else
+                            Shell.DoneToast(id, L.T("send.failedTitle"), failureDetail, null);
+                    }
                 }
                 Service.Touch();
                 break;
             }
             case "looking":
                 Model.Looking = (bool?)o["on"] ?? false;
+                Model.DiscoveryBeaconUnavailable = Model.Looking && (bool?)o["beacon"] == false;
                 break;
             case "link":
                 if ((bool?)o["up"] == true) Model.Detail = Model.Detail.Replace(L.T("err.engine"), "");
@@ -1066,21 +1509,187 @@ public sealed class App : Application
         }
     }
 
-    static string Describe(JsonArray? files)
+    async Task HandleStoredAsync(string id, string from, string folder, List<string> names,
+                                 Dictionary<string, string> livePairs, HashSet<string> pairedMovies, string? askIcon, RelayEnd? relayTo)
     {
-        if (files is null || files.Count == 0) return L.T("what.some");
-        int photos = 0, videos = 0, other = 0;
-        foreach (var f in files)
+        var convertHeic = Settings.AutoConvertHeic;
+        var built = await Task.Run(() =>
         {
-            var type = (f as JsonObject)?["type"]?.ToString() ?? "";
-            if (type.Contains("image") || type.Contains("jpeg") || type.Contains("png") || type.Contains("heic")) photos++;
-            else if (type.Contains("movie") || type.Contains("video") || type.Contains("mpeg")) videos++;
-            else other++;
+            var records = new List<TransferRecord>();
+            string? hero = null;
+            foreach (var name in names)
+            {
+                if (pairedMovies.Contains(name)) continue;
+                var full = Path.Combine(folder, name);
+                var url = TransferHistory.TryReadUrlFile(full);
+                var paths = new List<string>();
+                var displayName = name;
+                var isLive = livePairs.TryGetValue(name, out var movName);
+
+                if (string.IsNullOrEmpty(url) && convertHeic && MediaHelper.IsHeic(full))
+                {
+                    if (MediaHelper.TryConvertHeicToJpg(full, out var jpgPath, out var convErr))
+                    {
+                        EngineLog($"heic: converted {name} -> {Path.GetFileName(jpgPath)}");
+                        paths.Add(jpgPath);
+                        displayName = Path.GetFileName(jpgPath);
+                        hero ??= jpgPath;
+                    }
+                    else if (!string.IsNullOrEmpty(convErr))
+                    {
+                        EngineLog($"heic: skipped {name}: {convErr}");
+                    }
+                }
+
+                paths.Add(full);
+                if (isLive && movName is not null) paths.Add(Path.Combine(folder, movName));
+                if (hero is null && string.IsNullOrEmpty(url) && MediaHelper.IsToastPreviewable(full)) hero = full;
+
+                records.Add(new TransferRecord
+                {
+                    Direction = "received",
+                    Peer = from,
+                    Name = string.IsNullOrEmpty(url) ? displayName : TransferHistory.ShortUrlLabel(url),
+                    Paths = paths,
+                    Url = url,
+                    Bytes = string.IsNullOrEmpty(url) ? MediaHelper.SumBytes(paths) : 0,
+                    LivePhoto = isLive,
+                });
+            }
+            return (records, hero);
+        });
+
+        var hero = built.hero ?? askIcon;
+        string? linkTitle = null;
+        if (built.records.FirstOrDefault(r => r.IsLink) is { } linkRec)
+        {
+            var (fetchedTitle, fetchedThumb) = await MediaHelper.TryFetchLinkPreviewAsync(linkRec.Url, hero);
+            if (!string.IsNullOrEmpty(fetchedTitle))
+            {
+                linkTitle = fetchedTitle;
+                linkRec.Name = fetchedTitle;
+            }
+            if (!string.IsNullOrEmpty(fetchedThumb)) hero = fetchedThumb;
+        }
+
+        var relayFiles = new List<string>();
+        var allTempPaths = new List<string>();
+        foreach (var rec in built.records)
+        {
+            if (rec.IsLink || rec.Paths.Count == 0) continue;
+            if (File.Exists(rec.Paths[0])) relayFiles.Add(rec.Paths[0]);
+            foreach (var p in rec.Paths)
+                if (!allTempPaths.Contains(p, StringComparer.OrdinalIgnoreCase))
+                    allTempPaths.Add(p);
+        }
+        var shouldRelay = relayTo is not null && relayFiles.Count > 0;
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            foreach (var rec in built.records) AddHistory(rec);
+            Model.RaiseStored();
+            if (shouldRelay)
+            {
+                _ = TryRelayAsync(id, from, relayTo!, folder, relayFiles, allTempPaths);
+                return;
+            }
+            if (_sendInfo.Count == 0 && _requests.Count == 0) Service.TransferDone();
+            if (built.records.Count == 0)
+            {
+                Shell.DoneToast(id, L.F("done.received", from), L.F("done.savedTo", folder), folder);
+                return;
+            }
+            var first = built.records[0];
+            if (built.records.Count == 1 && first.IsLink)
+            {
+                var linkBody = linkTitle ?? first.Url;
+                var sub = linkTitle is not null ? TransferHistory.ShortUrlLabel(first.Url) : null;
+                Shell.ReceivedToast(id, L.F("done.receivedLink", from), linkBody, folder, first.Id, hero, isLink: true, subtitle: sub);
+                return;
+            }
+            var body = built.records.Count == 1
+                ? (first.SizeText.Length > 0 ? $"{first.Name} · {first.SizeText}" : first.Name)
+                : L.F("send.summary", first.Name, built.records.Count, built.records.Count - 1);
+            if (built.records.Count > 1)
+            {
+                _recentBatches[id] = built.records.SelectMany(r => r.Paths).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                if (_recentBatches.Count > 24) _recentBatches.Remove(_recentBatches.Keys.First());
+                Shell.ReceivedToast(id, L.F("done.received", from), body, folder, first.Id, hero, batchId: id);
+            }
+            else
+            {
+                Shell.ReceivedToast(id, L.F("done.received", from), body, folder, first.Id, hero);
+            }
+        });
+    }
+
+    async Task TryRelayAsync(string id, string from, RelayEnd to, string folder, List<string> relayFiles, List<string> tempPaths)
+    {
+        /* Only the chosen other end: never another device that happens to be near. */
+        Device? FindTarget() => Model.Devices.FirstOrDefault(d => to.Is(d) && !d.Busy);
+
+        var target = FindTarget();
+        if (target is null)
+        {
+            LookOn(to.Protocol);
+            var deadline = DateTime.UtcNow.AddSeconds(to.Protocol == RelayEnd.AirDrop ? 6.5 : 5.0);
+            while (DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(250);
+                target = await Dispatcher.InvokeAsync(FindTarget);
+                if (target is not null) break;
+            }
+            if (_send is null && _window is not { IsVisible: true })
+                await Dispatcher.InvokeAsync(StopLookingLater);
+        }
+
+        await Dispatcher.InvokeAsync(() =>
+        {
+            target ??= FindTarget();
+            if (target is null)
+            {
+                EngineLog($"relay: {to.Label} not found for {from}; kept files in {folder}");
+                Shell.DoneToast(id, L.F("relay.noTargetTitle", to.Name), L.F("mta.relay.noTargetBody", from), folder);
+                return;
+            }
+            EngineLog($"relay: forwarding {relayFiles.Count} file(s) from {from} -> {target.Name} ({target.Protocol})");
+            SendFilesToDevice(target, relayFiles, (from, tempPaths));
+        });
+    }
+
+    static double Num(JsonNode? n)
+    {
+        if (n is not JsonValue v) return 0;
+        if (v.TryGetValue<double>(out var d)) return d;
+        if (v.TryGetValue<long>(out var l)) return l;
+        if (v.TryGetValue<int>(out var i)) return i;
+        if (v.TryGetValue<decimal>(out var m)) return (double)m;
+        return 0;
+    }
+
+    static string Describe(JsonArray? files, int linkCount = 0, JsonArray? urls = null)
+    {
+        int photos = 0, videos = 0, other = 0;
+        if (files is not null)
+        {
+            foreach (var f in files)
+            {
+                var type = (f as JsonObject)?["type"]?.ToString() ?? "";
+                if (type.Contains("image") || type.Contains("jpeg") || type.Contains("png") || type.Contains("heic")) photos++;
+                else if (type.Contains("movie") || type.Contains("video") || type.Contains("mpeg")) videos++;
+                else other++;
+            }
         }
         var parts = new List<string>();
         if (photos > 0) parts.Add(L.F("what.photos", photos));
         if (videos > 0) parts.Add(L.F("what.videos", videos));
+        if (linkCount > 0)
+        {
+            var host = urls is { Count: 1 } && (string?)urls[0] is { } u && Uri.TryCreate(u, UriKind.Absolute, out var uri)
+                ? $" ({uri.Host})" : "";
+            parts.Add(L.F("what.links", linkCount) + host);
+        }
         if (other > 0) parts.Add(L.F("what.files", other));
-        return string.Join(L.T("what.join"), parts);
+        return parts.Count == 0 ? L.T("what.some") : string.Join(L.T("what.join"), parts);
     }
 }

@@ -1,6 +1,6 @@
 # 无线网卡兼容性列表
 
-[English](COMPATIBILITY.md) · 简体中文 · [返回 README](../README.zh-CN.md) · [底层架构与多网卡路线（英文）](HARDWARE.md)
+[English](COMPATIBILITY.md) · 简体中文 · [返回 README](../README.md) · [底层架构与多网卡路线（英文）](HARDWARE.md)
 
 nekodrop 在用户态直接驱动无线网卡芯片，使 Windows 原生运行苹果 AWDL 协议。随着项目从 Intel 扩展至跨品牌多网卡支持，所有网卡族均通过模块化 `CardCatalog` 与 `radio_backend.h` 契约接入：
 
@@ -30,7 +30,7 @@ nekodrop 在用户态直接驱动无线网卡芯片，使 Windows 原生运行�
 | Intel Wi-Fi 6 AX203 / 9560（So CNVi） | 同 AX211 | `so-a0-hr/jf-b0-68` | 同时连 Wi-Fi / 按需 | ⚠️ 已内置，待实测 |
 | Intel Meteor Lake（Ma） | `7E40` `2729` | MA-B0/GF API 89 和 PNVM | 优先按需模式 | 已做离线测试，待实机验证。[移植记录](../PORTING-MTL.md) |
 | Intel SnJ | `2726` | SoSnj | — | 缺少固件 |
-| Intel Wi-Fi 7 BE200 / BE201（`bz` 族） | `272B` `A840` `E440` | API 86+ MLD/Link | 同时连 Wi-Fi / 按需 | 🗓️ 中长期规划 |
+| **Intel Wi-Fi 7 BE200**（`bz`/`gl` 族） | `272B` | API 100，MLD | 同时连 Wi-Fi / 按需 | 🧪 **已内置，实验性，还没在真机上跑过**（[BE200.md](BE200.md)）；BE201/BE211 CNVi（`A840` `7740` `E440`）需要 CNVi 硬件 |
 | 老款 Intel 9260（`2526`）/ 8–9 代 9560（`9DF0`/`A370`） | `2526` `9DF0` `A370` | `iwm` 旧式 FH DMA | — | ❌ 暂不支持（上游 `hal_iwm` 无 AWDL 支持） |
 
 ---
@@ -45,13 +45,13 @@ nekodrop 在用户态直接驱动无线网卡芯片，使 Windows 原生运行�
 
 ---
 
-## MediaTek（`VEN_14C3`）— `mt76` 后端（`nekodrop-radio-mt.exe`，首先支持 MT7902）
+## MediaTek（`VEN_14C3`）— `mt76`（`nekodrop-radio-mt.exe`）与 `mtkradio`（`nekodrop-radio-mtk.exe`）
 
 | 网卡 / 系列 | PCI Device ID | 支持模式 | 状态 |
 |---|---|---|---|
 | **MediaTek MT7902** | `7902` | 同时连 Wi-Fi（仅 5 GHz）与按需接管 | ⚠️ 用户态 mt76/mt7921 移植（`mtradio/`）。一张卡上双向 AirDrop 实测可用（华硕台式机，`SUBSYS_60401A3B`）：双向 A-MPDU，接收约 15 MB/s，发送约 5 MB/s。同时连 Wi-Fi：固件同一时间只有一个信道，radio 在路由器和 AWDL 之间分时切换（约 3/4 时间在路由器上，AirDrop 传数据时减少；固件选速率并接收路由器的 A-MPDU，实测下载约 3.5 MB/s、上传约 1.3 MB/s，CCMP 在主机侧完成）。2.4 GHz 上需要 ACK 的帧发不出去，因此 Wi-Fi 只连 5 GHz。需要 linux-firmware 的 `WIFI_*_MT7902*`（Windows 驱动自带的那份不认 UNI 命令） |
-| **MediaTek MT7921 / RZ608** | `7961` `0608` | 按需接管（后续可演进并发） | 🗓️ 规划中（`regproxy` 已支持 BAR0 1 MiB；WFDMA 架构极契合用户态 AWE） |
-| **MediaTek MT7922 / RZ616** | `7922` `0616` | 按需接管（后续可演进并发） | 🗓️ 规划中（与 MT7921 共享约 95% 代码） |
+| **MediaTek MT7922 / RZ616** | `7922` `0616` | 同时连 Wi-Fi（仅 5 GHz，实验性）与按需接管 | 🧪 **已内置，实验性**（`mtkradio/`，`nekodrop-radio-mtk.exe`）。已在 MT7922 / AMD RZ616（`14C3:0616`）上实测双向 AirDrop 可用（[#40](../../../pull/40)，[MT7922.md](MT7922.md)）。同时连 Wi-Fi（主机侧 CCMP、路由器与 AWDL 单信道分时切换、AP STA 记录与主机侧 RX BA 重排）**尚未在真机上测试**，目前限于 5 GHz。需要 linux-firmware 的 `WIFI_*_MT7922*` |
+| **MediaTek MT7921 / RZ608** | `7961` `0608` | 同时连 Wi-Fi（仅 5 GHz，实验性）与按需接管 | ⚠️ **已内置，实验性，尚未在真机上测试**（`mtkradio/`，`nekodrop-radio-mtk.exe`；与 MT7922 共享 Connac2 WFDMA 与并发站点路径）。需要 linux-firmware 的 `WIFI_*_MT7961*` |
 | MediaTek MT7925 | `7925` | 按需接管 | 🗓️ 规划中 |
 
 ---

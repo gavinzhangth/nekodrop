@@ -1,6 +1,6 @@
 # Wi-Fi Card Compatibility
 
-English · [简体中文](COMPATIBILITY.zh-CN.md) · [Back to README](../README.md) · [Architecture & Driver Roadmap](HARDWARE.md)
+English · [简体中文](COMPATIBILITY.zh-CN.md) · [Back to README](../README.en.md) · [Architecture & Driver Roadmap](HARDWARE.md)
 
 nekodrop drives the Wi-Fi chip directly from user mode so Windows can speak Apple's AWDL protocol natively. As nekodrop expands beyond Intel into multi-vendor cards, every card family uses a modular backend behind `CardCatalog` and `radio_backend.h`:
 
@@ -28,9 +28,10 @@ nekodrop drives the Wi-Fi chip directly from user mode so Windows can speak Appl
 | Intel Wireless-AC 9560 / 9462 / 9461 (Qu/QuZ CNVi) | same as AX201 | `Qu/QuZ-jf-b0-68` | Concurrent & On-Demand | ⚠️ Built-in, untested |
 | Intel Wi-Fi 6E AX411 / Killer AX1690 (CNVi) | same as AX211 | `so-a0-gf4-a0-68` + PNVM | Concurrent & On-Demand | ⚠️ Built-in, untested ([#7](../../../issues/7)) |
 | Intel Wi-Fi 6 AX203 / 9560 (So CNVi) | same as AX211 | `so-a0-hr/jf-b0-68` | Concurrent & On-Demand | ⚠️ Built-in, untested |
+| **Intel Wi-Fi 6 AX203** (Bz, Arrow Lake CNVi) | `7740` | linux-firmware `bz-b0-hr-b0-100` + PNVM, MLD | Concurrent & On-Demand | ✅ **Tested on hardware**: two-way AirDrop with a Mac |
 | Intel Meteor Lake (Ma) | `7E40` `2729` | MA-B0/GF API 89 + PNVM | On-Demand first | Offline tests only. [Porting notes](../PORTING-MTL.md) |
 | Intel SnJ | `2726` | SoSnj | — | Missing firmware |
-| Intel Wi-Fi 7 BE200 / BE201 (`bz`) | `272B` `A840` `E440` | API 86+ MLD/Link | Concurrent & On-Demand | 🗓️ Planned (longer-term) |
+| **Intel Wi-Fi 7 BE200** (`bz`/`gl`) | `272B` | API 100, MLD | Concurrent & On-Demand | 🧪 **Built-in, experimental, not yet run on a real card** ([BE200.md](BE200.md)); BE201/BE211 CNVi (`A840` `E440`) need CNVi hardware |
 | Legacy Intel 9260 (`2526`) / 8th–9th gen 9560 (`9DF0`/`A370`) | `2526` `9DF0` `A370` | `iwm` legacy FH DMA | — | ❌ Not supported (`hal_iwm` has no AWDL) |
 
 ---
@@ -45,13 +46,13 @@ nekodrop drives the Wi-Fi chip directly from user mode so Windows can speak Appl
 
 ---
 
-## MediaTek (`VEN_14C3`) — `mt76` backend (`nekodrop-radio-mt.exe`, MT7902 first)
+## MediaTek (`VEN_14C3`) — `mt76` (`nekodrop-radio-mt.exe`) & `mtkradio` (`nekodrop-radio-mtk.exe`)
 
 | Card / Family | PCI Device IDs | Modes | Status |
 |---|---|---|---|
 | **MediaTek MT7902** | `7902` | Concurrent (5 GHz Wi-Fi only) & On-Demand | ⚠️ user-mode mt76/mt7921 port (`mtradio/`). Concurrent: the firmware has one channel, so the radio time-shares it between the router and AWDL (about 3/4 of the time on the router, less while AirDrop moves data; ~3.5 MB/s download and ~1.3 MB/s upload measured with firmware rate control and the router's A-MPDUs, host-side CCMP). AirDrop both ways verified on one card (ASUS desktop, `SUBSYS_60401A3B`, iPhone on 5 GHz ch 44): A-MPDU both ways, ~15 MB/s receive, ~5 MB/s send. On 2.4 GHz frames needing an ACK never complete, so it sends without ACK there. Needs linux-firmware's `WIFI_*_MT7902*` (the Windows driver's copy ignores UNI commands) |
-| **MediaTek MT7921 / RZ608** | `7961` `0608` | On-Demand (Concurrent feasible later) | 🗓️ Planned (BAR0 1 MiB ready in `regproxy`; WFDMA architecture is AWE-friendly) |
-| **MediaTek MT7922 / RZ616** | `7922` `0616` | On-Demand (Concurrent feasible later) | 🗓️ Planned (shares ~95% code with MT7921) |
+| **MediaTek MT7922 / RZ616** | `7922` `0616` | Concurrent (5 GHz Wi-Fi only, experimental) & On-Demand | 🧪 **Built-in, experimental** (`mtkradio/`, `nekodrop-radio-mtk.exe`). Two-way AirDrop tested on an MT7922 / AMD RZ616 (`14C3:0616`, [#40](../../../pull/40), [MT7922.md](MT7922.md)). Concurrent mode (host-side CCMP, time-sharing between the router and AWDL, AP STA record and RX BA reorder) is **untested on hardware**; gated to 5 GHz pending 2.4 GHz ACK testing. Needs linux-firmware's `WIFI_*_MT7922*` |
+| **MediaTek MT7921 / RZ608** | `7961` `0608` | Concurrent (5 GHz Wi-Fi only, experimental) & On-Demand | ⚠️ **Built-in, experimental, untested on hardware** (`mtkradio/`, `nekodrop-radio-mtk.exe`; shares the Connac2 WFDMA and Concurrent station path with MT7922). Needs linux-firmware's `WIFI_*_MT7961*` |
 | MediaTek MT7925 | `7925` | On-Demand | 🗓️ Planned |
 
 ---

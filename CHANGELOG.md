@@ -1,8 +1,713 @@
 # Changelog / 更新日志
 
 > Release channels / 发布通道：
-> - **Stable（稳定版 / Latest）**：长期保留、经过稳定基线锁定的版本。当前稳定版为 **`v2.1.1`**（首个稳定基线为 `v0.1.22`）。
+> - **Stable（稳定版 / Latest）**：长期保留、经过稳定基线锁定的版本。当前稳定版为 **`v2.3.6`**（首个稳定基线为 `v0.1.22`）。
 > - **Hourly（每时预览版 / Pre-release）**：持续迭代的预览版（客户端默认也会收到；取消勾选「包括预览版」就只收稳定版）；GitHub Releases 仅滚动保留最新 4 个每时版 + 稳定版（最多 5 个 Release），历史 Git Tag 全部保留。
+
+---
+
+## v2.3.8 (Preview / 预览版)
+
+### 中文
+
+- **合并 PR #104（[@Futaoj](https://github.com/Futaoj)）：AWDL 接收帧软件 CRC-32 提速 4.3–4.6×**：
+  - 将 `strip_valid_fcs` 中的逐字节 IEEE CRC-32 查表升级为 slicing-by-8（`iwxradio/src/awdl_fcs.h`，由 `iwxradio` 与 `mtradio` 共用），不对齐输入安全，微基准吞吐由 ~660–820 MB/s 提升至 ~2.8–3.8 GB/s，降低高吞吐接收时的 CPU 占用，并补充非对齐与全部尾部长度回归单测。
+- **合并 PR #105（[@Futaoj](https://github.com/Futaoj)）：大幅缩短 iPhone 省略 HTTP 结束块时的收尾等待（500 ms → 40 ms）**：
+  - 部分 iPhone 发送视频或 Live Photo 时在完整传输 CPIO + DVZip / gzip 数据后保持连接不发零长度结束块；现仅在确认流完整后对下一 chunk 头首字节使用 40 ms 超时（收到首字节即恢复正常超时），小文件接收收尾由 ~508 ms 降至 ~45 ms，并新增完整边界回归测试。
+
+### English
+
+- **Merged PR #104 ([@Futaoj](https://github.com/Futaoj)): 4.3–4.6× faster software CRC-32 for AWDL RX FCS checks:**
+  - Replaced byte-at-a-time IEEE CRC-32 in `strip_valid_fcs` with unaligned-safe slicing-by-8 (`iwxradio/src/awdl_fcs.h`, shared by `iwxradio` and `mtradio`), lifting microbenchmark throughput from ~660–820 MB/s to ~2.8–3.8 GB/s with full regression coverage.
+- **Merged PR #105 ([@Futaoj](https://github.com/Futaoj)): Cut final wait for complete iPhone uploads missing the HTTP zero chunk (500 ms → 40 ms):**
+  - After a complete CPIO + DVZip/gzip archive finishes at a chunk boundary, applies a 40 ms wait strictly to the first byte of the next chunk header (restoring normal timeout on partial headers or incomplete streams), cutting tail completion from ~508 ms to ~45 ms with full regression tests.
+
+---
+
+## v2.3.7 (Preview / 预览版)
+
+### 中文
+
+- **修复非 MLD Intel 网卡（AX211 / AX210 / AX201 / AX200 / 9560）连接 WPA3 路由器触发固件崩溃、导致 AirDrop 双端不可见（[#30](https://github.com/zheznanohana/nekodrop/issues/30)）**：
+  - 此前 `sta_set_mfp()` 向非 MLD 固件发送了带 `bit 9` 的 `ADD_STA` 命令，在 AX211（`51F1`）等固件上立即引发 `LMAC error 0x00002b00` 致命断言，服务被迫还原驱动并退出 AirDrop。现改为遵循 Linux `iwlwifi` 做法，在 `ADD_STA_KEY` 中通过 `STA_KEY_MFP`（`BIT(15)`）启用 PMF，不再发送无效的 `ADD_STA` 修改命令。只经过编译和自测，待 WPA3 真机验证。
+- **真正修好「同时连 Wi-Fi 时沿用电脑原来的 MAC 地址」并消除 15–20 秒启动卡顿（[#96](https://github.com/zheznanohana/nekodrop/issues/96)）**：
+  - 定位到 `v2.3.5`–`v2.3.6` 写注册表 `NetworkAddress` 的方式会被 OpenVPN `tap-windows6` 驱动拒绝所有不含本地管理位（`0x02`）的真实出厂网卡 MAC，导致每次启动白等 10+ 秒后仍回退为 TAP 虚拟地址。
+  - 现改为在 `sta.conf` 中传入原 Windows 无线网卡 MAC，并在无线电进程（`iwxradio` / `mtradio` / `mtkradio` 共用 `sta_mac_nat.h`）的 TAP 边界做透明二层与控制面 MAC 转换（Ethernet + ARP + DHCPv4 `chaddr` / Option 61 + IPv6 NDP），零重启延迟，路由器 802.11 站点表、ARP 表与 DHCP 固定 IP / 设备名均直接看到电脑原本的 MAC 地址（已通过离线单测，待真机验证）。
+- **新增「按需模式传完文件后立即归还网卡」开关（默认关闭，[#96](https://github.com/zheznanohana/nekodrop/issues/96)）**：
+  - 在 *设置 → 网络与接收* 新增开关：开启后，按需模式收发完成约 5 秒即归还网卡给 Windows（并在 15 秒内忽略旁边亮屏设备的被动蓝牙唤醒），无需干等默认 90 秒空闲超时。
+- **完善 Apple ID 登录 `-22410` 错误提示（[#98](https://github.com/zheznanohana/nekodrop/issues/98)）**：
+  - 明确说明开启 **高级数据保护（ADP）** 或 FIDO 硬件安全密钥均会触发 Apple 传统 GSA 协议拒绝（`-22410`），引导使用「从 Mac 导入」。
+
+### English
+
+- **Fix WPA3 / PMF firmware crash (`LMAC error 0x00002b00`) on non-MLD Intel cards (AX211 / AX210 / AX201 / AX200 / 9560) ([#30](https://github.com/zheznanohana/nekodrop/issues/30)):**
+  - `sta_set_mfp()` previously sent an `ADD_STA` modify command with bit 9 set, immediately triggering a fatal `LMAC 0x00002b00` assert on non-MLD Intel firmware whenever joining a WPA3/PMF-required router, forcing the service to abort and leave AirDrop dead. Now follows Linux `iwlwifi` by enabling MFP via `STA_KEY_MFP` (`BIT(15)`) in `ADD_STA_KEY` instead. Compiled and self-tested; awaiting live WPA3 hardware confirmation.
+- **Fix "Keep this PC's MAC address in Concurrent mode" for factory OUI MACs and remove the 15–20 s startup stall ([#96](https://github.com/zheznanohana/nekodrop/issues/96)):**
+  - `tap-windows6` rejects any `NetworkAddress` registry override without the locally-administered bit (`0x02`), which rejected every real factory Wi-Fi MAC and made startup stall 10+ s before silently falling back to the TAP MAC.
+  - Replaced registry overrides with transparent TAP-boundary MAC translation (`sta_mac_nat.h`, shared by Intel/MediaTek stations) covering 802.11, ARP, DHCPv4 (`chaddr` + Option 61), and IPv6 NDP with full checksum recalculation and zero adapter-restart delay. Unit-tested; awaiting live hardware confirmation.
+- **Add opt-in "Release Wi-Fi card right after transfer (On demand)" toggle (default off, [#96](https://github.com/zheznanohana/nekodrop/issues/96)):**
+  - When enabled in *Settings → Network and receiving*, On-Demand mode returns the Wi-Fi card to Windows ~5 s after a transfer finishes (with a 15 s passive-BLE cooldown so a nearby unlocked iPad does not re-take it immediately) instead of waiting the default 90 s idle timeout.
+- **Clarify Apple ID `-22410` sign-in error hint ([#98](https://github.com/zheznanohana/nekodrop/issues/98)):**
+  - Explicitly notes that both **Advanced Data Protection (ADP)** and FIDO/hardware security keys cause Apple's legacy GSA protocol to reject sign-in (`-22410`), guiding users to "Import from a Mac".
+
+---
+
+## v2.3.6 (Stable / 稳定版)
+
+### 中文
+
+- **LocalSend 发送失败**：发给 LocalSend 设备时会报「An error occurred while sending the request」。原因是 LocalSend 接收方要求发送方出示自己的证书，nekodrop 没带，对方就断开了连接。现在会带上证书，已在一加手机上的官方 LocalSend 实测发送成功。发送失败时的提示也改成了人话；如果对方没有回应，会自动换 HTTP / HTTPS 再试一次。
+- **中继设置页**：还没有规则时，「还没有规则」几个字和中间的方框叠在一起，已修好。
+
+### English
+
+- **Sending to LocalSend failed** with "An error occurred while sending the request": LocalSend receivers demand the sender's own certificate and dropped the connection without one. nekodrop now presents it; tested sending to the official LocalSend app on a OnePlus phone. Failures now read as a plain sentence, and a receiver that does not answer is tried once more over the other of HTTP / HTTPS.
+- **Relay settings:** with no rules, "No rules yet" no longer overlaps the box in the middle.
+
+---
+
+## v2.3.5 (Preview / 预览版)
+
+### 中文
+
+- **AX203 开了「实验性 Wi-Fi 6 上网」后发不出文件、网卡反复重启**：v2.3.4 里 AX203 传文件时会暂时让出上网连接，但在 Wi-Fi 6 连接上，传完恢复连接时固件会卡死并崩溃，导致发给 iPhone / iPad 失败（"no answer"）、网卡反复重启。这一版在 Wi-Fi 6 连接上不再让出连接，Wi-Fi 5 连接保持 v2.3.4 的做法不变。只影响开了实验性 Wi-Fi 6 的 AX203（[#96](https://github.com/zheznanohana/nekodrop/issues/96)，感谢 [@Aobing-code](https://github.com/Aobing-code) 的测试和日志）。只经过编译和自测，还没有真机验证。
+- **LocalSend 互传（实验性，默认关闭）**：*设置 → 互传与中继* 新增「启用 LocalSend 互传」。打开后可以和装了 [LocalSend](https://localsend.org/) 的设备互传（安卓、iPhone、Mac、Windows、Linux），需要在同一个 Wi-Fi 或局域网里。设备出现在雷达上，收发和 AirDrop 用同一套界面。按 LocalSend 协议 v2 实现，使用 TCP / UDP 53317 端口，安装时会加上局域网防火墙规则。暂不支持对方要求 PIN 码。
+- **中继改为按规则转发**：以前是「苹果发来的转给附近随便一台安卓，反过来也一样」，附近有多台设备时会转错，而且中继一开就会自动接收任何人的文件。现在在 *设置 → 互传与中继* 里添加规则，每条写明「谁发来的文件，转给谁」，iPhone、安卓、LocalSend 可以任意组合，也能一次添加双向规则。上方的流向图画出每台设备的文件转到哪里。只有规则里的来源会被自动接收并转发，其他人发来的照常接收。**从旧版升级后需要先添加规则，中继才会工作。**
+- **路由器是 WPA/WPA2 混合加密时连不上网**（[#97](https://github.com/zheznanohana/nekodrop/issues/97)）：这类路由器的广播组密钥用 TKIP，nekodrop 自己的上网连接不支持，以前会每 5 秒重试一次，电脑一直断网。现在会说明原因（WPA/WPA2 混合、仅 TKIP、WEP 或旧版 WPA），把网卡还给 Windows 继续上网，AirDrop 改为按需使用；这个网络会被记住一周，期间不再尝试接管。把路由器改成 WPA2-PSK（AES）后，在托盘菜单重新选一次「同时」模式即可。
+- **Windows 11 25H2 上安装失败**（[#73](https://github.com/zheznanohana/nekodrop/issues/73)）：给驱动 DLL 签名时，PowerShell 不是返回失败、而是直接报错「不支持哈希算法」，安装器没接住，跳过了改用 signtool 签名的备用方案，安装中止。现在两种失败都会改用 signtool，先从安装包里恢复原始文件再签名并验证。感谢 [@CarzyBilly](https://github.com/CarzyBilly) 的定位和补丁。
+- **MT7902 内存不足时反复重启**（[#94](https://github.com/zheznanohana/nekodrop/issues/94)）：网卡需要的 4 GiB 以下内存一时不够时，本该等 5、10、20 秒再重试，但附近手机每次唤醒 AirDrop 都会绕过等待立即重试，一秒内重试好几次，反而更难凑够内存。现在唤醒会尊重等待时间；连续失败把网卡还给 Windows 后，60 秒内不会被自动唤醒重启。
+- **发送窗口可以一键清空**：待发送文件旁边新增「清空」按钮，清掉已选的文件（不会删除电脑上的文件）（[#100](https://github.com/zheznanohana/nekodrop/pull/100)，感谢 [@GGBond-cer](https://github.com/GGBond-cer)）。
+- **「不支持该类型文件」提示卡片**：背景改为不透明，多显示器时不会超出屏幕；新增可发送文件类型说明（[docs/FILE-TYPES.zh-CN.md](docs/FILE-TYPES.zh-CN.md)）（[#99](https://github.com/zheznanohana/nekodrop/pull/99)，感谢 [@GGBond-cer](https://github.com/GGBond-cer)）。
+- **同时连 Wi-Fi 时沿用电脑原来的 MAC 地址**（[#96](https://github.com/zheznanohana/nekodrop/issues/96)）：以前路由器看到的是 nekodrop 虚拟网卡的地址，像一台新设备。现在默认沿用 Windows 无线网卡原来的地址，DHCP 固定 IP、MAC 过滤和设备名照常生效；*设置 → 网络与接收* 里可以关掉。
+
+### English
+
+- **AX203 with Experimental Wi-Fi 6 on: sending fails and the radio keeps restarting:** v2.3.4 lets the AX203 step away from its Wi-Fi connection during a transfer, but on a Wi-Fi 6 link the firmware hung and crashed when the link came back, so sending to an iPhone / iPad failed ("no answer") and the radio restarted over and over. On a Wi-Fi 6 link the connection is no longer paused; Wi-Fi 5 links keep the v2.3.4 behavior. Only affects AX203 with experimental Wi-Fi 6 on ([#96](https://github.com/zheznanohana/nekodrop/issues/96), thanks to [@Aobing-code](https://github.com/Aobing-code) for testing and logs). Build and self-tests only, not yet verified on hardware.
+- **LocalSend (experimental, off by default):** A new **Enable LocalSend** switch in *Settings → Sharing & relay*. Send to and receive from devices running [LocalSend](https://localsend.org/) (Android, iPhone, Mac, Windows, Linux) on the same Wi-Fi or local network; they show up on the radar and use the same send and receive screens as AirDrop. Implements LocalSend protocol v2 on TCP / UDP port 53317, with local-network firewall rules added by the installer. Receivers that ask for a PIN are not supported yet.
+- **Relay now works by rules:** It used to pass Apple files to whichever Android device was nearby and the other way round, which picked the wrong device when several were around, and it accepted anyone's files while on. Now you add rules in *Settings → Sharing & relay*, each saying whose files go on to which device, in any mix of iPhone, Android and LocalSend, optionally both ways at once; a diagram shows where each device's files go. Only the sources in the rules are accepted and passed on automatically; anyone else's files are received as usual. **After upgrading, add rules before the relay works.**
+- **No internet on a WPA/WPA2 mixed router** ([#97](https://github.com/zheznanohana/nekodrop/issues/97)): such routers keep TKIP as their broadcast (group) cipher, which nekodrop's own connection does not support; it used to retry every 5 s and leave the PC offline. Now it says why (WPA/WPA2 mixed, TKIP only, WEP or the original WPA), gives the card back to Windows so the PC stays online, and runs AirDrop on demand; the network is remembered for a week. After setting the router to WPA2-PSK (AES), choose Concurrent again in the tray menu.
+- **Install failing on Windows 11 25H2** ([#73](https://github.com/zheznanohana/nekodrop/issues/73)): signing the driver DLL, PowerShell threw "hash algorithm not supported" instead of returning a failure, the installer did not catch it, and skipped its signtool fallback. Both kinds of failure now go to signtool, which signs the shipped copy of the file and verifies it. Thanks to [@CarzyBilly](https://github.com/CarzyBilly) for tracking it down and the patch.
+- **MT7902 restarting over and over when memory is short** ([#94](https://github.com/zheznanohana/nekodrop/issues/94)): when the card's memory below 4 GiB ran short, the radio was meant to wait 5, 10, then 20 s before trying again, but every AirDrop wake-up from a phone nearby skipped the wait and retried at once, several times a second, which made the shortage worse. Wake-ups now respect the wait, and after the card is given back for repeated failures they do not restart it for 60 s.
+- **Clear the send window in one click:** a new **Clear** button next to the staged files removes them all (nothing on disk is deleted) ([#100](https://github.com/zheznanohana/nekodrop/pull/100), thanks to [@GGBond-cer](https://github.com/GGBond-cer)).
+- **"File type cannot be sent" card:** now opaque and kept on the right monitor, plus a guide to which files can be sent ([docs/FILE-TYPES.md](docs/FILE-TYPES.md)) ([#99](https://github.com/zheznanohana/nekodrop/pull/99), thanks to [@GGBond-cer](https://github.com/GGBond-cer)).
+- **Concurrent mode keeps this PC's MAC address** ([#96](https://github.com/zheznanohana/nekodrop/issues/96)): routers used to see the nekodrop adapter's own address, like a new device. Now it uses the address Windows' Wi-Fi adapter had, so DHCP reservations, MAC filters and device names still apply; it can be turned off in *Settings → Network*.
+
+---
+
+## v2.3.4 (Preview / 预览版)
+
+### 中文
+
+- **iPad / iPhone 发给电脑时卡住或收不到**：开了高吞吐模式后，iPad 和新版 iOS 会把数据打包成一种特殊格式发过来，nekodrop 一直没能正确拆开，数据被直接丢掉，表现为接收窗口迟迟不弹出、电脑连不上 iPhone、传输卡住或 408 超时。v2.2.14 曾经修过一次，但判断条件写错了，其实没有生效。这一版改正了解包；如果还有解不开的数据帧，日志会记录它开头的原始字节，方便继续排查。还需要遇到问题的用户复测确认（[#30](https://github.com/zheznanohana/nekodrop/issues/30)；可能也影响 [#54](https://github.com/zheznanohana/nekodrop/issues/54)、[#66](https://github.com/zheznanohana/nekodrop/issues/66)、[#88](https://github.com/zheznanohana/nekodrop/issues/88)）。
+- **AX203 同时连 Wi-Fi 时接收慢**：合并 [#95](https://github.com/zheznanohana/nekodrop/pull/95)（感谢 [@lincoo2019](https://github.com/lincoo2019) 的实机定位）。iPhone 传文件期间，nekodrop 会短暂让出上网连接（每次最多 20 秒），并改用不聚合的方式接收。实测同一个 174 MB 文件从 1.6 KB/s 提到 8.2 MB/s。只对 AX203 生效，BE200 和其他网卡不变。
+- **实验性 Wi-Fi 6 上网（默认关闭）**：*设置 → 实验性功能* 新增「实验性 Wi-Fi 6 上网」。打开后，nekodrop 自己连的 Wi-Fi 遇到 Wi-Fi 6 路由器时会用 Wi-Fi 6（802.11ax）连接，不支持的路由器照旧用 Wi-Fi 5。仅限 Intel 网卡（9560 除外）。这一版只在编译和自测里验证过，还没有真机测试；连不上或断流请关掉它，并附上诊断报告反馈。
+- **MT7902**：发送卡住时，日志会多记录发送队列和接收报告的计数，方便排查 iPhone 出现后电脑反复重启网卡的问题（[#94](https://github.com/zheznanohana/nekodrop/issues/94)）。只加日志，行为不变。
+
+### English
+
+- **iPad / iPhone to PC stalls or never arrives:** With high-throughput mode on, iPads and recent iOS versions wrap their data in a format nekodrop failed to unpack, so it was dropped: the accept window came late or not at all, the PC could not reach the iPhone, and transfers stalled or ended in a 408 timeout. v2.2.14 tried to fix this, but its check was wrong and never took effect. This release corrects the unwrapping, and logs the first bytes of any data frame it still cannot read. Still to be confirmed by the users who hit it ([#30](https://github.com/zheznanohana/nekodrop/issues/30); possibly also [#54](https://github.com/zheznanohana/nekodrop/issues/54), [#66](https://github.com/zheznanohana/nekodrop/issues/66), [#88](https://github.com/zheznanohana/nekodrop/issues/88)).
+- **AX203 receiving slowly in Concurrent mode:** Merged [#95](https://github.com/zheznanohana/nekodrop/pull/95) (thanks to [@lincoo2019](https://github.com/lincoo2019) for tracking it down on hardware). While an iPhone is sending, nekodrop briefly steps away from its Wi-Fi connection (at most 20 s at a time) and receives unaggregated. The same 174 MB file went from 1.6 KB/s to 8.2 MB/s. AX203 only; BE200 and other cards are unchanged.
+- **Experimental Wi-Fi 6 internet (off by default):** A new **Experimental Wi-Fi 6 internet** switch in *Settings → Experimental*. When on, nekodrop's own Wi-Fi connection joins a Wi-Fi 6 router with Wi-Fi 6 (802.11ax); other routers are joined with Wi-Fi 5 as before. Intel cards only (not the 9560). Checked only by the build and self-tests so far, not yet on hardware; if the network won't connect or drops, turn it off and send a diagnostic report.
+- **MT7902:** When sending stalls, the log now records the send-queue and receive-report counters, to track down the radio restarting over and over once an iPhone appears ([#94](https://github.com/zheznanohana/nekodrop/issues/94)). Logging only; no behavior change.
+
+---
+
+## v2.3.3 (Preview / 预览版)
+
+### 中文
+
+- **新增安卓互传联盟支持（MTA v2 LAN，实验性，默认关闭）**：
+  - 设置页新增「安卓互传（实验性，默认关闭）」开关，纯用户态、零新增运行时依赖，支持与同一局域网 Wi-Fi 下的互传联盟 v2 机型（一加 / OPPO / 小米 / vivo / 荣耀 / 真我等）双向收发文件：BLE 雷达自动发现、流式 `ZIP_STORED` 实时解包保存、并行 Slicing-by-8 CRC32 校验，并在安装时自动配置局域网防火墙规则。
+  - **速度说明**：单网卡处于「并发模式（Concurrent）」时，安卓 → 电脑接收可跑满高速聚合，电脑 → 安卓上传受单卡分时及部分路由器 TX 聚合兼容限制约 ~2 MB/s；如需电脑向安卓高速传输大文件（50–80 MB/s），可切换至「按需模式（On Demand）」或使用有线/副网卡。
+- **新增跨生态中转模式（Apple AirDrop ⇄ 安卓互传，默认关闭）**：
+  - 开启后以本机作为桥接中转，支持在 iPhone / Mac（AirDrop）与安卓手机（互传联盟）之间自动转发文件。
+- **新增 BLE 隐私脱敏诊断扫描器**：
+  - 设置页内置一键 BLE 诊断扫描，自动脱敏 MAC 地址等隐私字段，便于不同品牌安卓机型排查互传广播兼容性。
+- **Intel 并发模式 STA 数据面增强（随 `DataPlaneAccel` 默认关闭）**：
+  - 为 Intel 并发模式新增 Station QoS Data（`0x88`）与 TID 0 TX Block Ack（A-MPDU）协商框架及 `txRate` 速率日志；遇到不响应 `ADDBA` 的路由器时自动平滑回退，关闭开关时零影响。
+
+### English
+
+- **Experimental Android Mutual Transmission Alliance support (MTA v2 over LAN, default off):**
+  - Added an opt-in **Android Share (Experimental)** toggle in Settings (pure user-mode, zero new runtime dependencies) for bidirectional file transfers with MTA v2 Android devices (OnePlus / OPPO / Xiaomi / vivo / Honor / realme, etc.) on the same Wi-Fi LAN: BLE radar discovery, streaming `ZIP_STORED` unpack, parallel Slicing-by-8 CRC32 verification, and automatic LAN firewall rules during installation.
+  - **Speed note:** In single-card **Concurrent** mode, Android → PC downloads run fast with RX aggregation, while PC → Android uploads are capped around ~2 MB/s on routers that ignore STA TX `ADDBA` requests; switch to **On Demand** mode (or use Ethernet / a secondary NIC) for full 50–80 MB/s PC → Android upload speeds.
+- **Cross-ecosystem Relay Mode (Apple AirDrop ⇄ Android MTA, default off):**
+  - Optional bridge mode using the Windows PC to relay files between Apple AirDrop devices and Android MTA devices.
+- **Privacy-redacted BLE diagnostic scanner:**
+  - Built-in one-click BLE scanner in Settings with automatic MAC/PII redaction to help diagnose vendor-specific MTA advertising packets.
+- **Intel Concurrent STA TX data-plane foundation (gated behind `DataPlaneAccel`, default off):**
+  - Added Station QoS Data (`0x88`) and TID 0 TX Block Ack (A-MPDU) negotiation plus `txRate` telemetry, with automatic clean fallback when an AP does not answer `ADDBA`.
+
+---
+
+## v2.3.2 (Preview / 预览版)
+
+### 中文
+
+- **合并 PR #93（@GGBond-cer，经安全与协议审查修订）**：
+  - **实验性 Concurrent Wi-Fi 数据面加速（默认关闭）**：新增设置开关 `DataPlaneAccel`（「实验性数据面加速（默认关闭）」），开启后在 Intel 并发模式下启用主机侧 64 槽位 **STA RX Block Ack 重排**（`iwx_rx_ba.h`，下行 ~20 → ~45 Mbps）与**双线程异步 TAP 写入器**（多线程下行实测 156–200 Mbps）；合入时修复了原 PR 中 802.11ac VHT 能力位误报 160 MHz、无条件通告 7935 B A-MSDU、TAP 统计无锁数据竞争及取消等待死锁问题，关闭时零影响。
+  - **发送文件夹明确提示卡片**：新增 `SendRules` 预检与应用内 `WarningWindow` 卡片，拦截文件夹/缺失文件并给出「进文件夹选文件 / 压缩为 ZIP / 分批发送」三种替代方案，取代旧版 `发送失败 · not_a_file` 弹窗。
+  - **还卡后自动重连 Windows Wi-Fi**：停止服务/还卡给原厂驱动后自动请求 Windows 重连默认已保存 Wi-Fi（若用户在 nekodrop 中主动断开则保持断开）。
+
+### English
+
+- **Merged PR #93 (@GGBond-cer, with review fixes):**
+  - **Experimental Concurrent Wi-Fi data-plane acceleration (default off):** single `DataPlaneAccel` toggle enabling host-side 64-slot **STA RX Block Ack reordering** (`iwx_rx_ba.h`, ~20 → ~45 Mbps) and **two async TAP writer threads** (156–200 Mbps multi-connection); fixed the VHT 160 MHz capability bit bug, unconditional 7935-byte A-MSDU bit, lock-free TAP stats race, and unbounded `CancelIoEx` wait before merging.
+  - **Clear folder-send warning card:** preflight `SendRules` + in-app `WarningWindow` explaining why folders cannot be sent directly and offering concrete alternatives instead of bare `not_a_file`.
+  - **Automatic Windows Wi-Fi reconnect on card give-back:** asks Windows to rejoin the default saved Wi-Fi profile when returning the adapter to its vendor driver.
+
+---
+
+## v2.3.1 (Stable / 稳定版)
+
+### 中文
+
+> 综合 `v2.2.14`–`v2.2.17` 全部实测验证改动的新稳定基线版本（替代 `v2.2.13`）。注：历史上曾短暂发布后回退的 `v2.3.0` Tag 予以保留不覆盖，因此正式稳定版编号为 **`v2.3.1`**，方便所有用户无缝升级。
+
+- **彻底修复亮屏 iPhone 被后台/挂机 BLE 唤醒拉断网**：
+  - 移除设置中的「待机 BLE 广播（`BleStandby`）」开关与后台 60 秒循环重脉冲（AirDrop BLE `0x05 0x12` 本质是发件方唤醒包，待机收件无需发送；后台定时重脉冲会反复把亮屏 iPhone 拉离路由器信道）；
+  - 移除发送窗口空闲挂机时 `peer_gone` 每 35 秒自动重脉冲，仅在打开发送窗口、连发预唤醒（`post_send`）及发送遇 `WinError 10061` 重试时触发精准唤醒，彻底杜绝干扰手机正常 Wi-Fi。
+- **传输提速与连发稳定性（AX201 实测连发 45.5 MB/s、零失败）**：
+  - 修复连发文件报 `WinError 10061` 发送失败（发送完成主动预唤醒 + 遇 10061 自动 12 秒内静默重试）；
+  - 单播速率阶梯（`RateLadder`）窗口减半至 16 帧，80 MHz 近距离高信号（`>= -54 / -46 dBm`）直接 VHT80 2SS 起步，TX A-MPDU 在收到 6 个大包（~9 KB）时立即触发，空闲保活 2.5 s（保留完整 `DELBA` 清理）；
+  - 修复 Intel 接收文件 30% 停滞 / HTTP 408（#91）：新增单播数据帧重传降速（降 2 档 → Legacy 24 Mb/s）及连续 4 帧失败/超时放弃立即降档。
+- **硬件与跨设备兼容性大幅增强**：
+  - **Intel AX203（`8086:7740`，Arrow Lake）** 正式支持并经实测双向收发正常（#84 / PR #90），严格隔离 Bz 与非 Bz 路径保护 AX200/AX201/AX210/AX211 零回归；
+  - **Intel 9462（1×1 SISO）** 自动识别单天线并关闭 2SS（#79）；
+  - **MT7922 / RZ616**：合入 PR #86（`MCU_UNI_CMD_SNIFFER 0x24` 修复并发扫描 0 beacon）、活跃传输期间后台扫描让渡至 15 秒（#54/#66/#87），以及 `<4 GiB` DMA 自适应分批重试与紧凑环回退（#87）；
+  - **`awdld` 协议兼容**：新增 `+HTC` 剥离与 Apple RFC 1042 封装 802.3 A-MSDU 解包，修复 iOS / iPadOS 26.x 大包 `PID 0x05ec`/`0x05df` 丢帧（#30/#66/#87/#88）；
+  - **合并 PR #92（@sh17632）**：支持可选环境变量 `NEKODROP_PIN_CHANNEL=<信道>` 用于固定信道/黑苹果 macOS 场景（#67）；
+  - **UI 与 Apple ID**：修复深色模式状态胶囊文字对比度；Apple ID 登录返回 `-22410` 时提示 FIDO 安全密钥改用「从 Mac 导入」（#89）。
+
+### English
+
+> New **Stable** baseline superseding `v2.2.13`, consolidating all live-verified fixes from `v2.2.14`–`v2.2.17` plus the BLE interference fix. (Versioned `v2.3.1` to preserve the historical `v2.3.0` tag untouched and guarantee seamless upgrades for everyone.)
+
+- **Stop pulling unlocked iPhones off Wi-Fi:**
+  - Removed the `BleStandby` UI toggle and its 60 s background BLE re-pulse loop (AirDrop BLE `0x05 0x12` is a sender wake packet, not needed for receiving in standby, and periodic rising edges repeatedly pulled nearby unlocked iPhones off their router channel);
+  - Removed idle `peer_gone` every-35 s BLE re-pulses while leaving intentional wake pulses for Send open, `post_send` back-to-back readiness, and `WinError 10061` send retries.
+- **Speed & back-to-back reliability (verified 45.5 MB/s back-to-back, 0 failures on AX201):**
+  - Fixed back-to-back send `WinError 10061` failures (`post_send` wake + 12 s auto-retry);
+  - Faster cold-start TX ramp (16-frame `RateLadder`, RSSI-seeded VHT80 2SS start at strong close-range RSSI, immediate TX A-MPDU entry at 6 payload frames / ~9 KB, 2.5 s idle DELBA grace);
+  - Fixed Intel RX 30% stall / HTTP 408 (#91) with per-retry TX rate fallback and immediate step-down on 4 consecutive failures or abandoned frames.
+- **Hardware & protocol compatibility:**
+  - Verified **Intel AX203 (`8086:7740`)** support with strict non-Bz fast-path isolation (#84 / PR #90) and **Intel 9462** 1×1 SISO detection (#79);
+  - **MT7922 / RZ616:** PR #86 (`MCU_UNI_CMD_SNIFFER 0x24`), 15 s background scan yield (#54/#66/#87), and `<4 GiB` DMA adaptive batch retry + compact-ring fallback (#87);
+  - **`awdld`:** `+HTC` stripping & RFC 1042 802.3 A-MSDU unwrapping (#30/#66/#87/#88);
+  - **PR #92 (@sh17632):** opt-in `NEKODROP_PIN_CHANNEL=<n>` (#67);
+  - **UI & Apple ID:** dark-mode status pill text contrast fix and localized `-22410` FIDO security-key guidance (#89).
+
+---
+
+## v2.2.17 (Preview / 预览版)
+
+### 中文
+
+- **修复 Intel 接收文件 30% 停滞 / HTTP 408（#91）**：新增单播数据帧重传降速（第 2 次重试降两档、第 3 次起回退至稳健的 Legacy 24 Mb/s），同时在连续 4 帧首传失败或出现帧超时放弃时立刻触发 `RateLadder` 降档，避免弱信号/干扰波动时 TCP ACK 死磕高阶 VHT80 MCS 8 导致传输卡死超时。
+- **首传极速冷启动优化（类 Apple 预热）**：80 MHz 下若对端近距离信号足够强（`awdl_dbm >= -54 dBm` 直接从 VHT80 2SS MCS 4 起步，`>= -46 dBm` 从 MCS 7 起步，弱信号或 20/40 MHz 仍保持保守起步）；同时将 TX A-MPDU 聚合触发门槛下调至 **6 个大包（~9 KB，约 1–2 ms 立即触发，不再空等 100 ms 窗口）**，空闲保活微调至 2.5 s（仍完整发送 `DELBA` 清理）。
+- **合并 PR #92（@sh17632）**：新增可选环境变量 `NEKODROP_PIN_CHANNEL=<信道>`，支持将 Intel 射频钉在指定监听信道（默认不设时行为完全不变），方便黑苹果/第三方无线驱动 macOS 场景与固定信道排查（#67）。
+- **MT7922 / RZ616 `<4 GiB` DMA 分配加固（#87）**：AWE 低地址物理页探测新增自适应分批减半与 3 轮重试，并在 `<4 GiB` 内存紧张时自动回退至紧凑环配置（256 RX / 128 TX，仅需 720 页而非 1250 页），显著降低大内存机器重启后报 `only N lockable pages below 4 GiB` 的概率。
+- **AX203 正式标记为已实测验证（#84 / PR #90）**：社区实测原版 v2.2.15 在 Arrow Lake AX203（`8086:7740`）上双向发现与收发均正常；同步在安装器支持网卡提示中补充列出 `AX203`。
+- **Apple ID FIDO 安全密钥登录提示（#89）**：当 Apple ID 登录返回 `-22410` 时，客户端直接补充中文/英文提示说明 Apple 传统 GSA 协议不支持硬件安全密钥，引导改用「从 Mac 导入」。
+
+### English
+
+- **Fix Intel RX mid-transfer stall / HTTP 408 (#91):** added per-retry unicast data rate fallback (drop 2 steps on retry 1, fall back to robust Legacy 24 Mb/s on retry 2+) and immediate `RateLadder` step-down after 4 consecutive first-attempt failures or any abandoned frame, preventing TCP ACKs from getting stuck retrying at VHT80 2SS MCS 8 during SNR dips.
+- **First-transfer instant max speed:** on 80 MHz, seed `RateLadder` initial step from peer AWDL RSSI (`>= -54 dBm` -> VHT80 2SS MCS 4; `>= -46 dBm` -> VHT80 2SS MCS 7; weak signal or 20/40 MHz stays conservative), and enter TX A-MPDU immediately once **6 payload frames (~9 KB)** arrive instead of waiting 100 ms; extended idle DELBA grace modestly from 1.5 s to 2.5 s.
+- **Merged PR #92 (@sh17632):** opt-in `NEKODROP_PIN_CHANNEL=<n>` environment variable in `iwxradio` to keep the radio pinned to a specific peer listen channel (zero impact when unset; helps hackintosh / third-party macOS Wi-Fi drivers and channel debugging, #67).
+- **MT7922 `<4 GiB` DMA hardening (#87):** adaptive batch halving + 3-attempt retry in `mtkradio`'s AWE allocator, plus automatic compact-ring fallback (256 RX / 128 TX, requiring 720 pages instead of 1250) when `<4 GiB` pages are tight.
+- **AX203 marked verified (#84 / PR #90):** promoted Arrow Lake AX203 (`8086:7740`) to `tested = true` following community bidirectional verification on v2.2.15, and listed `AX203` in `install.ps1`'s supported-card message.
+- **Apple ID FIDO security key hint (#89):** show a clear localized hint on `-22410` sign-in failures explaining that Apple's legacy GSA protocol does not support hardware security keys and directing users to "Import from a Mac".
+
+---
+
+## v2.2.16 (Preview / 预览版)
+
+### 中文
+
+- **修复连发文件报 `WinError 10061` 发送失败**：每次发送完成后立即主动触发一次 BLE 唤醒重脉冲（趁用户选下一个文件时提前唤醒 iPhone 已关闭的 8770 端口）；若连发撞上对端刚关端口（`10061`），自动重脉冲并每 1.5 秒静默重试（最多 12 秒）等待对端重开端口，不再直接秒报发送失败；真正失败时立即释放设备保活。
+- **更激进的发送速率爬升曲线**：单播速率阶梯（`RateLadder`）升档窗口从 32 帧减半至 **16 帧**（爬升速度翻倍），TX A-MPDU 聚合触发阈值从 250 ms / 24 帧收紧至 **100 ms / 12 帧（~18 KB）**，小/中文件也能瞬间切入 80 MHz 聚帧高速发送。
+
+### English
+
+- **Fix back-to-back send `WinError 10061` failure:** proactively trigger a BLE wake re-pulse right after `sent` finishes (waking iOS `sharingd`'s closed port 8770 before the next send); if a back-to-back send hits `WinError 10061` before `/Ask`, trigger BLE re-pulse and retry every 1.5 s for up to 12 s instead of failing immediately, and release the peer hold immediately on genuine failure.
+- **Faster TX ramp-up curve:** halved `RateLadder` step-up window from 32 to **16 frames** (2× faster climb to VHT80 2SS MCS 8) and tightened `BaTxBulk` A-MPDU entry from 250 ms / 24 frames to **100 ms / 12 frames (~18 KB)** so small and medium files enter A-MPDU almost immediately.
+
+---
+
+## v2.2.15 (Preview / 预览版)
+
+### 中文
+
+- **修复发完文件立刻断联**：批量发送结束后不再立即撤销设备保活，改为顺延 10 秒宽限期等待 mDNS 刷新，避免刚传完 0.15 秒就误报 `peer_gone`。
+- **修复待机蓝牙广播下的重连慢 / 重脉冲失效**：统一全进程为**唯一一个** WinRT BLE 广播器（杜绝 `Receiving` 与 `Looking` 同时跑两个广播互相掩盖 2.5 秒静默间隔的问题）；打开发送窗口接入待机广播时立刻执行一次完整的 2.5 秒停播再重启（`OFF → ON` 上升沿），并在发送窗口打开期间暂停 60 秒后台定时重脉冲。
+
+### English
+
+- **Fix immediate disconnect after sending:** keep the peer alive for a 10 s grace window after a transfer completes instead of dropping the hold immediately, preventing false `peer_gone` right after large sends.
+- **Fix slow rediscovery under Standby BLE:** coordinate a single process-wide WinRT BLE publisher so `repulse()` always creates a genuine 2.5 s silent gap over the air; attaching `Looking` to an existing standby beacon immediately triggers a fresh 2.5 s `OFF → ON` rising edge and pauses the 60 s background standby timer while the send window is open.
+
+---
+
+## v2.2.14 (Preview / 预览版)
+
+### 中文
+
+- **MT7922 / RZ616 并发扫描修复**：合并 [#86](https://github.com/zheznanohana/nekodrop/pull/86)（感谢 `@YiHoooong`），在 Connac2 固件开启 `MCU_UNI_CMD_SNIFFER (0x24)` 解决并发扫描 0 beacon 问题；同时在有 AirDrop 流量或活跃对端同步期间将后台扫描让渡 15 秒，避免中断传输触发 408 超时。([#54](https://github.com/zheznanohana/nekodrop/issues/54)、[#66](https://github.com/zheznanohana/nekodrop/issues/66)、[#87](https://github.com/zheznanohana/nekodrop/issues/87))
+- **Intel AX203（8086:7740）实验性支持（完全隔离至 Bz 路径）**：基于 [#83](https://github.com/zheznanohana/nekodrop/pull/83) / [#85](https://github.com/zheznanohana/nekodrop/pull/85) 重新合入，并修复了 `keep_on_channel()` 在非 Bz 网卡上返回 `true` 导致主循环 CPU 空转的严重问题，补齐 Bz 监听链路的 `IWX_LINK_CONTEXT_MODIFY_QOS_PARAMS` EDCA 应用标志，同时将 `RxReorder`、STA Block Ack 和中断掩码严格限定在 Bz 分支内，确保 AX200/AX201/AX210/AX211 路径与 v2.2.13 完全一致，且独立 BE200（`8086:272B`）不再触碰 CNVi AUX 寄存器。([#84](https://github.com/zheznanohana/nekodrop/issues/84)、[#53](https://github.com/zheznanohana/nekodrop/issues/53))
+- **新版 iOS / iPadOS 26.2 数据帧解包**：在 `awdld` 接收路径支持 `+HTC` 控制字段剥离及 Apple RFC 1042 封装的 802.3 A-MSDU 子帧解包（修复 `PID 0x05ec` / `0x05df` / `0x04c5` 大量 `unhandled frame` 丢帧问题）。([#30](https://github.com/zheznanohana/nekodrop/issues/30)、[#66](https://github.com/zheznanohana/nekodrop/issues/66)、[#87](https://github.com/zheznanohana/nekodrop/issues/87))
+- **Intel 9462 与待机蓝牙唤醒**：1×1 网卡（如 9462 `8086:06F0`）建 BA 站不再强制置 `MIMO2`；待机蓝牙广播每 60 秒以完整 2.5 秒停顿重脉冲，并保留打开发送窗口时的独立新唤醒边沿，在遇到对端 8770 端口拒连（`WinError 10061`）时也会按冷却时间自动重脉冲唤醒。([#79](https://github.com/zheznanohana/nekodrop/issues/79))
+
+### English
+
+- **MT7922 / RZ616 concurrent scan fix:** merged [PR #86](https://github.com/zheznanohana/nekodrop/pull/86) (thanks `@YiHoooong`) enabling `MCU_UNI_CMD_SNIFFER (0x24)` to fix 0-beacon scans, and extended background-scan yielding to 15 s around active AirDrop traffic or fresh peer sync. ([#54](https://github.com/zheznanohana/nekodrop/issues/54), [#66](https://github.com/zheznanohana/nekodrop/issues/66), [#87](https://github.com/zheznanohana/nekodrop/issues/87))
+- **Intel AX203 (8086:7740) experimental support (strictly Bz-isolated):** re-applied from [#83](https://github.com/zheznanohana/nekodrop/pull/83) / [#85](https://github.com/zheznanohana/nekodrop/pull/85) with critical isolation fixes: fixed `keep_on_channel()` busy-spinning non-Bz cards at 100% CPU, added missing `IWX_LINK_CONTEXT_MODIFY_QOS_PARAMS` for Bz listener EDCA, gated `RxReorder`, STA Block Ack, and Bz interrupt masks strictly to Bz so AX200/AX201/AX210/AX211 stay identical to v2.2.13, and guarded CNVi AUX access for discrete BE200 (`8086:272B`). ([#84](https://github.com/zheznanohana/nekodrop/issues/84), [#53](https://github.com/zheznanohana/nekodrop/issues/53))
+- **iOS / iPadOS 26.2 frame parsing:** added `+HTC` stripping and RFC 1042-encapsulated 802.3 A-MSDU unwrapping in `awdld` (`PID 0x05ec` / `0x05df` / `0x04c5` unhandled frame drops). ([#30](https://github.com/zheznanohana/nekodrop/issues/30), [#66](https://github.com/zheznanohana/nekodrop/issues/66), [#87](https://github.com/zheznanohana/nekodrop/issues/87))
+- **Intel 9462 & Standby BLE wake:** 1×1 cards (e.g. 9462 `8086:06F0`) no longer force `MIMO2` on BA stations; Standby BLE re-pulses every 60 s with a full 2.5 s stop gap while keeping independent fresh wake edges on send-window open and throttled re-pulses on `WinError 10061` refusal. ([#79](https://github.com/zheznanohana/nekodrop/issues/79))
+
+---
+
+## v2.2.13 (Preview / 预览版)
+
+### 中文
+
+- 深色主题下，窗口顶部的「已就绪，可收发」和其他状态文字会随主题变色，不再显示成难以辨认的黑字。 ([#80](https://github.com/zheznanohana/nekodrop/issues/80))
+
+### English
+
+- Fixed the title-bar status text staying black in dark mode. ([#80](https://github.com/zheznanohana/nekodrop/issues/80))
+
+---
+
+## v2.2.12 (Preview / 预览版) — 2026-11-26
+
+### 中文
+
+- **Apple ID 登录 `-27952` 与 `HTTP 503` 多配置回退与诊断（[#42](https://github.com/zheznanohana/nekodrop/issues/42)）**：
+  - 保留 `iCloud/7.21` 默认配置不变；当账号收到 `-27952`（或回退阶段收到 `HTTP 503 / 403`、`-80045` 等头部/平台拒绝）时，按 Windows 平台优先顺序自动步进切换已校验的客户端标识：`7.21` → `icloud-15`（真实 `AuthKitWin/1` + `iCloud/15.3.149`）→ `itunes`（`iTunes/12.12.4.1`）→ `macos-akd`（`Mac OS X` + `akd/1.0`），并持久化有效配置名至 `client.txt`（兼容迁移旧 `15.10`）；
+  - 回退配置下不再原地空等 45 秒，遇到 `HTTP 503` 快速切换下一配置，并在 `appleid.log` 中安全记录非 plist 响应的状态码、`Content-Type` 与前 120 字节错误摘要（不含任何凭据）。
+- **安装器 `.cat` 签名 `0xC0000225` 回退与升级失败服务恢复（[#73](https://github.com/zheznanohana/nekodrop/issues/73)）**：
+  - `installer/install.ps1` 在 `Set-AuthenticodeSignature` 对 `winawdl_regproxy.cat` / `winawdl_regproxy.dll` 签名失败（如 Windows 11 25H2 Build `26200.9974` 返回 `0xC0000225`）时，自动回退调用内置 `shell\signtool.exe` 签名并用 `Get-AuthenticodeSignature` / `signtool verify /pa` 验证；
+  - 升级停止旧版 `NekoDropService` 前记录其运行状态，若后续步骤异常失败，自动尝试重启服务，避免原有可用服务停留在 `Stopped`。
+- **界面优化与实验性开关**：
+  - **雷达实时速度单行完整显示**：加宽节点状态行并禁止折行（悬停可看完整文案），微调上方节点最小轨道间距，避免第二行速度文字被中心电脑图标遮挡；
+  - **待机 BLE 广播开关**：在 **设置 → 网卡与高级 → 实验性功能** 新增 **「待机 BLE 广播（后台持续可被发现）」** 开关（默认关闭，切换后自动重启引擎并下发 `NEKODROP_BLE_STANDBY`）。
+- **MediaTek 驱动共享 32-bit KMDF 公共缓冲区辅助模块（[#74](https://github.com/zheznanohana/nekodrop/pull/74)，感谢 `@Yanlyn`）**：
+  - 新增 `driver/common/` 共享分配器头文件与 `CTest` 单元测试。
+
+### English
+
+- **Apple ID `-27952` / `HTTP 503` multi-profile fallback & diagnostics ([#42](https://github.com/zheznanohana/nekodrop/issues/42)):**
+  - Keeps `iCloud/7.21` unchanged by default; on `-27952` (or header/platform refusals such as `HTTP 503 / 403` and `-80045` on fallback), steps through Windows-first verified client profiles (`7.21` → `icloud-15` with `AuthKitWin/1` → `itunes` → `macos-akd`), persisting the working profile in `client.txt` (migrating legacy `15.10`);
+  - Fails fast on fallback `HTTP 503` instead of sleeping 45 s per header and logs safe diagnostic snippets (status, `Content-Type`, 120-char excerpt, no secrets) on non-plist responses.
+- **Installer `.cat` signing fallback & service recovery ([#73](https://github.com/zheznanohana/nekodrop/issues/73)):**
+  - Falls back to bundled `shell\signtool.exe` (followed by signature verification) when `Set-AuthenticodeSignature` fails on `winawdl_regproxy.cat` / `.dll` (seen on Windows 11 25H2 build `26200.9974` with `0xC0000225`);
+  - Records whether `NekoDropService` was running before stopping it and attempts to restart the service in `trap` if setup fails later.
+- **UI refinements & experimental toggle:**
+  - **Single-line radar transfer speed:** Widened node status text with `NoWrap` + tooltip and slightly raised `minOrbit` clearance so live speed stays readable clear of the center PC icon;
+  - **Standby BLE beacon toggle:** Added **Standby BLE beacon (stay discoverable in background)** under **Settings → Card and advanced → Experimental** (`NEKODROP_BLE_STANDBY`, off by default, restarts engine on change).
+- **Shared 32-bit KMDF common-buffer allocator for MediaTek queues ([#74](https://github.com/zheznanohana/nekodrop/pull/74), thanks `@Yanlyn`):**
+  - Added `driver/common/` headers and `CTest` unit tests.
+
+---
+
+## v2.2.11 (Preview / 预览版) — 2026-11-26
+
+### 中文
+
+- **P0 严重修复：MediaTek MT7921 / RZ608（`14C3:7961`、`14C3:0608`）安全模式与 DMA 退出保护（[#72](https://github.com/zheznanohana/nekodrop/issues/72)）**：
+  - **MT7921 强制按需模式（On-Demand Only）**：在 MT7921 真机重启稳定性充分验证之前，将 `14C3:7961` 与 `14C3:0608` 切换为仅按需接管（开机不自动接管、空闲自动交还原厂 `mtkwl6ex` 驱动、服务停止/系统关机时必定归还原厂驱动），避免系统重启后卡死在接管/蓝屏循环；已验证的 MT7922 / RZ616（`14C3:0616`、`14C3:7922`）保持支持 5 GHz 同时模式；
+  - **加固 MT7921/MT7922 DMA 停止与关机时序**：`NekoDropService` 给 `nekodrop-radio-mtk.exe` 的优雅退出等待从 `2 秒` 延长至 `6 秒`；`mtkradio` 在收到 `quit`/关机信号时立即中断阻塞的 MCU 等待并在 join 工作线程前直接执行完整 `dma_disable(force=true)` + `wfsys_reset()`，确保 WFDMA 彻底停止（`TX/RX_DMA_BUSY == 0`）后再释放 AWE 物理内存页；
+  - **增强 RegProxy 崩溃兜底 `close_ops`**：若进程异常终止，`RpEvtFileCleanup` 会自动关闭 WFDMA 与 PCIe MAC 中断、停用 TX/RX DMA、复位 WFDMA 逻辑并将 `WFSYS_SW_RST_B` 保持在复位态（正常 `close()` 完成后清除该兜底规则，保持 ROM 就绪态）。
+- **MediaTek MT7921 切信道超时与收包卡死修复（[#72](https://github.com/zheznanohana/nekodrop/issues/72)）**：
+  - 将 MT7921（`0x7961`）运行时 `CHANNEL_SWITCH` 超时从 `500 ms` 提升至 `1500 ms`（避免跨 80 MHz 子带校准时提前超时并触发重叠切换），并将 `SET_CHAN_DOMAIN` 5 GHz 带宽上限按芯片区分（MT7921 设为 80 MHz，MT7922 保持 160 MHz）；
+  - 修复 `move_to()` 切信道失败一次后将 `move_failed` 反转清零、导致永久放弃回切 AWDL 信道的缺陷，改为带退避的持续重试；
+  - 每次 `CHANNEL_SWITCH` 失败时同步重下发 `MCU_CE_CMD_SET_RX_FILTER`（按 Linux `mt7921_mcu_set_rxfilter` 改为 `wait_resp=false`，启动同时提速约 1 秒）并清零 `MT_ARB_SCR_RX_DISABLE`，防止接收通道被锁死；
+  - 修正固件就绪日志芯片名显示（`0x7961` 正确输出 `MT7921 firmware booted and ready!`）。
+
+### English
+
+- **P0 Critical Safety Fix: MediaTek MT7921 / RZ608 (`14C3:7961`, `14C3:0608`) boot safety & DMA teardown hardening ([#72](https://github.com/zheznanohana/nekodrop/issues/72)):**
+  - **MT7921 forced On-Demand only:** Switched `14C3:7961` and `14C3:0608` to On-Demand mode (`SupportsConcurrentWifi = false`) until reboot safety is verified on real hardware — Windows keeps the vendor `mtkwl6ex` driver at boot and while idle, and `Supervisor.Dispose()` always hands the card back on shutdown. Verified MT7922 / RZ616 (`14C3:0616`, `14C3:7922`) keep 5 GHz Concurrent mode;
+  - **Hardened MT7921/MT7922 DMA shutdown sequence:** Increased `NekoDropService`'s graceful `"quit"` wait for `mtkradio` from `2 s` to `6 s`; `mtkradio` now aborts in-flight MCU waits immediately on shutdown and executes full `dma_disable(force=true)` + `wfsys_reset()` before joining worker threads or releasing AWE physical pages;
+  - **Crash-safe RegProxy `close_ops`:** Added PCIe MAC interrupt disable, WFDMA logic reset, and `WFSYS_SW_RST_B` reset assertion to RegProxy's handle-cleanup ops (cleared on normal `dev.close()` after clean reset).
+- **MediaTek MT7921 channel-switch timeout & RX freeze fixes ([#72](https://github.com/zheznanohana/nekodrop/issues/72)):**
+  - Raised MT7921 (`0x7961`) runtime `CHANNEL_SWITCH` timeout from `500 ms` to `1500 ms` (preventing premature timeouts when calibrating a new 80 MHz subband) and set MT7921 `SET_CHAN_DOMAIN` 5 GHz max width to 80 MHz;
+  - Fixed `move_to()` toggling `move_failed` back to `false` after a failed retune (which permanently abandoned returning to the AWDL channel), replacing it with bounded periodic retries;
+  - Re-apply `MCU_CE_CMD_SET_RX_FILTER` (`wait_resp=false`, matching Linux `mt7921_mcu_set_rxfilter` and saving ~1 s at startup) and clear `MT_ARB_SCR_RX_DISABLE` whenever a channel switch fails;
+  - Fixed firmware-ready log to print `MT7921` for `0x7961` instead of hardcoded `MT7922`.
+
+---
+
+## v2.2.10 (Preview / 预览版) — 2026-11-26
+
+### 中文
+
+- **发送/接收实时传输速率显示（带设置开关）**：
+  - 在雷达视图与设备列表中，发送和接收进度旁按 250 ms 平滑窗口实时显示传输速率（如 `发送中 42% · 48.5 MB/s` / `接收中 60% · 46.2 MB/s`，自动在 `KB/s` 与 `MB/s` 间切换，窄雷达节点支持自动折行）；
+  - 在 **设置 → 常规** 新增 **「传输时显示实时速率」** 开关（默认开启）。
+- **发完大文件后 iPhone 消失自动重唤醒修复**：
+  - 发送大文件进行中持续为目标对端保活，避免超过 20 秒的传输期间撞上 `PEER_SILENCE_SECONDS` 误判掉线；
+  - 当已知对端在传输结束后撤掉 mDNS（`peer_gone`）且窗口仍处于查找状态时，自动触发一次 BLE 广播重脉冲（暂停 2.5 秒后以新广播事件重启，并在「所有人」模式下刷新随机哈希），让 iOS `sharingd` 无需息屏再亮屏即可重新响应并回到列表（15 秒冷却防抖）。
+- **更新完成后启动方式可选（[#71](https://github.com/zheznanohana/nekodrop/pull/71)，感谢 `@GGBond-cer`）**：
+  - 在 **设置 → 关于与更新** 新增 **「更新完成后启动」** 选项，可选择打开 **主面板**（默认）或静默启动到 **托盘**；
+  - 安装脚本同步加入 `RestartApplications=no`，避免静默更新时 Inno Setup Restart Manager 与单实例交接竞态。
+
+### English
+
+- **Live AirDrop transfer speed display (with Settings toggle):**
+  - Displays smoothed (250 ms window) real-time throughput (`KB/s` / `MB/s`) next to both send and receive progress in Radar and List views (with centered wrapping on narrow radar nodes);
+  - Added **Show live transfer speed** toggle under **Settings → General** (on by default).
+- **Post-transfer peer re-wake & active-transfer keepalive:**
+  - Keeps the peer alive in `Looking` throughout active bulk uploads so transfers exceeding 20 s do not trigger premature `PEER_SILENCE_SECONDS` expiry;
+  - Automatically re-pulses the Windows BLE AirDrop beacon (2.5 s pause + fresh `Start`, refreshing random bytes when not using Apple ID hashes, 15 s cooldown) whenever a known peer withdraws mDNS (`peer_gone`) while still looking, so iOS `sharingd` re-opens `_airdrop._tcp` without locking/unlocking the iPhone screen.
+- **Choose main panel or tray after update ([#71](https://github.com/zheznanohana/nekodrop/pull/71), thanks `@GGBond-cer`):**
+  - Added **After an update** (**Main panel** / **Tray**) under **Settings → About & updates**, passing `/SHOWAPP` to Inno Setup and setting `RestartApplications=no` to avoid Restart Manager race conditions.
+
+---
+
+## v2.2.9 (Preview / 预览版) — 2026-11-26
+
+### 中文
+
+- **吞吐性能里程碑（AX201 实测双向 50+ MiB/s，约 53 MB/s，0 丢包 / 0 警告）**：
+  - 无线与数据面联合优化：零管道无锁共享内存数据面（4+4 MiB SHM + 手动复位事件）、8 KiB 接收 DMA 缓冲区、`ev_win.c` 公平轮询与 `pcap_dispatch` 32 帧批处理（消除接收侧 TCP ACK 饥饿）、8 MiB Wintun 环、流式 DVZip→CPIO 解包与 4 MiB 异步缓冲写入；
+  - 修复 Intel AX201（22000 家族）开启高吞吐模式（HE80）时 `TLC_MNG_CONFIG_CMD` 触发 `UMAC SYSASSERT` 的问题，并同步修复 Gen3（AX210 / AX211 / AX411 / BE200）8 KiB 接收 DMA 需同时置位 `RB_SIZE_4K | RB_SIZE_EXT_8K` 的掩码缺陷。
+- **MediaTek MT7922 / RZ616 深度修复（[#66](https://github.com/zheznanohana/nekodrop/issues/66)、[#54](https://github.com/zheznanohana/nekodrop/issues/54)）**：
+  - 修复并发扫描 0 信标 / 找不到 Wi-Fi 的问题：将无效的 `MT7921_FILTER_BCN_PRBRESP` 位替换为与 Linux `mt7921_mcu_set_beacon_filter(false)` 一致的 `MCU_CE_CMD_SET_RX_FILTER` `mode=2 / FIF_BIT_CLR` 显式清位；
+  - 修复 MT7922 单播数据发送卡死：首次向对端发送单播 QoS Data 帧时自动注册对端 WTBL 并启用 Connac2 固件速率自适应（RA），将重传上限 `REM_TX_COUNT` 从 `7` 提升至 `15`，避免广播 WCID 0 固定 54 Mbps 丢包；
+  - 修复 RX A-MSDU 解包与环形缓冲区溢出保护：在 `MT_RXD4_NORMAL_PAYLOAD_FORMAT != 0` 时剥离 Connac2 头部 2 字节填充并在 `mtk_main.cpp` 中将 A-MSDU 拆分为标准 QoS Data MPDU 送给 `awdld`，同时拦截已处理的 Category 3 Block Ack / BAR 帧以消除 `awdld` 无关告警，并在日志中新增帧类型与发送统计。
+- **Intel BE200（Wi-Fi 7）Bring-up 加固与诊断增强（[#53](https://github.com/zheznanohana/nekodrop/issues/53)）**：
+  - Bz 架构 TX/RX 环描述符与字节计数表（`bc_tbl`）改为 4096 字节页对齐，MLD 模式跳过旧版 `IWX_TIME_QUOTA_CMD`；
+  - 在 `start_monitor()` 各初始化命令后逐项检查 `CSR_INT` / `MSIX_HW_CAUSES` / `MSIX_FH_CAUSES`，并从 `ALIVE v4/v5/v7` 读取并完整转储双 LMAC（`LMAC0` + `LMAC1`）与 `UMAC` 错误表。
+- **Hyper-V / WinNAT 保留端口冲突回退与诊断（[#30](https://github.com/zheznanohana/nekodrop/issues/30)）**：
+  - 当 Hyper-V / WSL2 / Docker 占用覆盖 `8771-8779` 的 100 端口排除段导致 `WinError 10013` 时，AirDrop 接收端自动回退至 `18771-18779` 与 `28771-28779` 端口段（同步放行对应的链路本地入站防火墙规则）；
+  - 诊断报告 `report.ps1` 新增 IPv6 TCP 排除端口段输出（`netsh interface ipv6 show excludedportrange protocol=tcp`）。
+- **Apple ID 登录日志脱敏导出与标准错误捕获（[#42](https://github.com/zheznanohana/nekodrop/issues/42)）**：
+  - 修复 `AppleId.cs` 异步排空并记录 `appleid.exe` / `appleid-anisette.exe` 的 `stderr` 输出与退出码至 `appleid.log`；
+  - 在「Apple ID 登录弹窗」和「设置 → Apple ID」页新增「导出登录日志…」按钮（自动脱敏邮箱、用户名、电脑名与认证头），同时由 `report.ps1` 自动收录脱敏后的 `appleid.log`。
+- **实验性功能：待机 BLE 广播（[#69](https://github.com/zheznanohana/nekodrop/pull/69)，感谢 `@sh17632`）**：
+  - 新增环境变量开关 `NEKODROP_BLE_STANDBY=1`（默认关闭），开启后可在待机时维持低占空比 BLE AirDrop 广播以便快速唤醒。
+- **客户端自动接收状态同步**：修复自动接收文件时主界面雷达与传输列表进度不同步的问题。
+
+### English
+
+- **Throughput milestone (50+ MiB/s / ~53 MB/s bidirectional on Intel AX201, 0 drops / 0 warnings):**
+  - Lock-free zero-pipe SHM data plane (4+4 MiB SHM + manual-reset event), 8 KiB RX DMA buffers, fair polling in `ev_win.c` + 32-frame batching in `pcap_dispatch` (eliminating RX-side TCP ACK starvation), 8 MiB Wintun ring, streaming DVZip→CPIO extraction, and 4 MiB async buffered file writer;
+  - Fixed AX201 (22000 family) `UMAC SYSASSERT` on `TLC_MNG_CONFIG_CMD` under HE80 mode, and fixed Gen3 (AX210 / AX211 / AX411 / BE200) 8 KiB RX DMA to set `RB_SIZE_4K | RB_SIZE_EXT_8K` matching Linux `ctxt-info-v2.c`.
+- **MediaTek MT7922 / RZ616 fixes ([#66](https://github.com/zheznanohana/nekodrop/issues/66), [#54](https://github.com/zheznanohana/nekodrop/issues/54)):**
+  - Fixed 0-beacon scan failures by replacing invalid `MT7921_FILTER_BCN_PRBRESP` with Linux-matching `MCU_CE_CMD_SET_RX_FILTER` `mode=2` (`MT7921_FIF_BIT_CLR`) explicit flag clearing;
+  - Fixed unicast TX stalls by auto-registering peer WTBL entries on first unicast QoS Data frame so Connac2 firmware Rate Adaptation drives retries (raising `REM_TX_COUNT` from 7 to 15) instead of fixed 54 Mbps on broadcast WCID 0;
+  - Added Connac2 2-byte A-MSDU pad stripping (`MT_RXD4_NORMAL_PAYLOAD_FORMAT`), RX A-MSDU de-aggregation into standard QoS Data MPDUs for `awdld`, RX reassembly overflow drop guard, suppression of already-handled Category 3 Block Ack / BAR forwarding, and richer scan/TX counters.
+- **Intel BE200 (Wi-Fi 7) bring-up hardening & diagnostics ([#53](https://github.com/zheznanohana/nekodrop/issues/53)):**
+  - Page-aligned (4096 B) Bz ring descriptors and `bc_tbl`, skipped legacy `IWX_TIME_QUOTA_CMD` on MLD firmware, added per-command `CSR_INT` / `MSIX` fault checks in `start_monitor()`, and dumped both LMAC0 and LMAC1 (`lmac_data[1]`) plus UMAC error tables.
+- **Hyper-V / WinNAT excluded port fallback & diagnostics ([#30](https://github.com/zheznanohana/nekodrop/issues/30)):**
+  - Added separated fallback port ranges `18771-18779` and `28771-28779` (in both `engine.py` and the link-local Windows Firewall rule) so a 100-port Hyper-V exclusion block over `8771-8779` (`WinError 10013`) no longer prevents the AirDrop receiver from starting;
+  - Added `netsh interface ipv6 show excludedportrange protocol=tcp` output to `report.ps1`.
+- **Apple ID sign-in log capture & redacted export ([#42](https://github.com/zheznanohana/nekodrop/issues/42)):**
+  - Concurrently drains and logs `appleid.exe` / `appleid-anisette.exe` `stderr` and exit codes into `appleid.log`;
+  - Added an **Export sign-in log…** button in both the Apple ID sign-in dialog and Settings → Apple ID (automatically redacting e-mails, usernames, computer names, and auth headers), and included redacted `appleid.log` in `report.ps1`.
+- **Experimental standby BLE beacon ([#69](https://github.com/zheznanohana/nekodrop/pull/69), thanks `@sh17632`):**
+  - Opt-in via `NEKODROP_BLE_STANDBY=1` (off by default) to keep low-duty-cycle BLE AirDrop advertising active while on standby.
+- **Client UI:** Synced auto-accepted incoming transfers with the radar and transfer list progress views.
+
+---
+
+## v2.2.8 (Stable / 稳定版) — 2026-11-25
+
+### 中文
+
+- **MediaTek MT7922 / RZ616 信道切换超时修复、HE80 2SS LWTBL 与扫描优化（[#65](https://github.com/zheznanohana/nekodrop/pull/65)，感谢 `@YiHoooong`）**：
+  - 将 `mtkradio` 运行时信道切换超时 `move_timeout_ms` 从 `60 ms` 提升至 `500 ms`（适配 MT7922 5 GHz 125–453 ms 切道耗时），并在 `CHANNEL_SWITCH` 失败路径下始终恢复 `MT_WF_RFCR_BAND0` 接收过滤器，避免 AWDL 永久失聪（`0 awdl`）；
+  - 为 MT7922 启用 Wi-Fi 6（HE80 2SS）BSS 与对端 LWTBL（`STA_REC_PHY` / `STA_REC_HE` / `STA_REC_HE_V2` / `STA_REC_RA` / `STA_REC_STATE`），并在 HW TX BA 数据帧上放开固件速率自适应（RA）；
+  - 并发扫描切道改用 `CH_SWITCH_SCAN_BYPASS_DPD` 跳过冗余 DPD 校准以降低扫描耗时，并同步下发带 `FIF_BCN_PRBRESP_PROMISC` 的 `MCU_CE_CMD_SET_RX_FILTER` 修复扫描期间漏收信标/探测响应的问题。
+- **实验性功能：高吞吐模式（Wi-Fi 6 HE80 + MTU 1500）（参考 [`YiHoooong/owly`](https://github.com/YiHoooong/owly/tree/feat/windows-mtkradio)）**：
+  - 在「设置 → 高级 → 实验性」新增 **高吞吐模式（Wi-Fi 6 HE80 + MTU 1500）** 开关（默认关闭）；
+  - 开启后 `awdld` 在 5 GHz 80 MHz 下通过 AWDL Data Path State TLV 12 广播 Wi-Fi 6（HE80）能力（`-H`），并将 `awdl0` Wintun MTU 从 `1450` 提升至 `1500`（`-M 1500`），配合 `awdld` 已有 TCP GRO 合并与 MT7922 / Intel AX 网卡进一步提升双向吞吐。
+
+### English
+
+- **MediaTek MT7922 / RZ616 channel-switch timeout fix, HE80 2SS LWTBL & scan improvements ([#65](https://github.com/zheznanohana/nekodrop/pull/65), thanks `@YiHoooong`):**
+  - Raised `mtkradio` `move_timeout_ms` from `60 ms` to `500 ms` for real MT7922 5 GHz switch times (125–453 ms) and always calls `restore_rx_filter()` on `CHANNEL_SWITCH` failure so `MT_WF_RFCR_BAND0` never stays permanently deaf;
+  - Enabled Connac2 Wi-Fi 6 (HE80 2SS) BSS and peer LWTBL (`STA_REC_PHY`, `STA_REC_HE`, `STA_REC_HE_V2`, `STA_REC_RA`, `STA_REC_STATE`) with firmware Rate Adaptation on HW TX BA frames;
+  - Uses `CH_SWITCH_SCAN_BYPASS_DPD` during off-channel scan dwells to cut scan latency, and sends `MCU_CE_CMD_SET_RX_FILTER` synchronously with `MT7921_FILTER_BCN_PRBRESP` before `restore_rx_filter()`.
+- **Experimental: High-throughput mode (Wi-Fi 6 HE80 + MTU 1500) (inspired by [`YiHoooong/owly`](https://github.com/YiHoooong/owly/tree/feat/windows-mtkradio)):**
+  - Added an opt-in **High-throughput mode (Wi-Fi 6 HE80 + MTU 1500)** toggle under Settings → Experimental (off by default);
+  - Passes `-H -M 1500` to `awdld`, advertising Apple AWDL Wi-Fi 6 (HE80) in Data Path State TLV 12 on 5 GHz 80 MHz and raising `awdl0` Wintun MTU from `1450` to `1500`.
+
+---
+
+## v2.2.7 (Stable / 稳定版) — 2026-11-25
+
+### 中文
+
+- **更新器实时下载速率显示（[#64](https://github.com/zheznanohana/nekodrop/pull/64)，感谢 `@GGBond-cer`）**：
+  - 设置页检查并下载更新时，在进度百分比旁以约 500 ms 间隔实时显示当前下载速率（自动在 `KB/s` 与 `MB/s` 间切换），并在下载完成时汇报平均速率。
+- **更新器动态系统代理、浏览器同源 Web 回退与手动下载兜底（[#62](https://github.com/zheznanohana/nekodrop/issues/62)）**：
+  - 不再复用启动时固化的静态 `HttpClient`，改为每次检查与下载时实时读取当前 Windows 系统代理（含开机自启后才开启 Clash / v2rayN / VPN 代理的场景，以及 `HTTPS_PROXY` / PAC / TUN 模式）；
+  - 当 `api.github.com` 失败、超时或被限流时，自动回退到与浏览器相同的 `github.com/zheznanohana/nekodrop/releases/latest` 及 `releases.atom` 网页通道，并在校验发布页公布的 64 位 SHA-256 摘要后直接支持一键更新；
+  - 无论检查更新失败、API 限流还是下载失败，设置页状态栏均始终展示「打开下载页」兜底按钮，一键跳转到 GitHub Releases 手动下载。
+
+### English
+
+- **Live update download speed in Settings ([#64](https://github.com/zheznanohana/nekodrop/pull/64), thanks `@GGBond-cer`):**
+  - Displays live download throughput (`KB/s` / `MB/s`, sampled every ~500 ms) next to the download percentage in Settings, plus the overall average on completion.
+- **Dynamic system proxy, browser-style web fallback, and manual Releases fallback in Updater ([#62](https://github.com/zheznanohana/nekodrop/issues/62)):**
+  - Replaced the long-lived static `HttpClient` with fresh per-operation `SocketsHttpHandler` clients that dynamically resolve the current Windows user proxy (`HKCU\...\Internet Settings`, plus `HttpClient.DefaultProxy` for env vars / PAC / TUN VPNs) so enabling a VPN after boot works immediately;
+  - Automatically falls back to browser-accessible `github.com` release endpoints (`/releases/latest` and `releases.atom`) whenever `api.github.com` fails, times out, or is rate-limited, still verifying the published 64-hex SHA-256 digest before running any installer;
+  - Always surfaces the "Open Releases" fallback button in Settings on update check or download failures.
+
+---
+
+## v2.2.6 (Stable / 稳定版) — 2026-11-25
+
+### 中文
+
+- **并发模式 Wi-Fi 站点关联（Association Request）合规性与首连稳定性修复（[#60](https://github.com/zheznanohana/nekodrop/issues/60)）**：
+  - 修复启动后首次接入 Wi-Fi 时 `_state_since` 尚未对齐当前时钟导致跳过等待信标（`Listening`）、在未读取路由器能力前直接发起认证的问题；
+  - 关联请求帧补齐 IEEE 802.11 规范字段：对加密网络设置 Capability Info 的 `Privacy`（`0x0010`）位并按路由器信标对齐 `Short Slot Time`（`0x0400`），过滤 Supported / Extended Rates 中的 BSS Membership Selectors（避免在未携带 HE/EHT IE 时误宣称 Wi-Fi 6/7 成员资格），并在路由器广播 WMM 时携带标准 WMM Information Element（802.11n/ac HT/VHT 必需）；
+  - 当路由器拒绝关联（如 `status 45`）时，在日志中输出无隐私泄露的信标安全上下文（`ap_capab`、`rsn_caps`、`wmm`、`akm`、`pmf`、`ap_rsn` 十六进制），便于精确定位特殊路由器兼容问题。
+
+### English
+
+- **Concurrent-mode Wi-Fi station Association Request compliance & first-join beacon wait fix ([#60](https://github.com/zheznanohana/nekodrop/issues/60)):**
+  - Anchored `_state_since` on the first `tick()` after `start()` and reset `_beacon_seen`, preventing the initial Wi-Fi join at startup from timing out `State::Listening` immediately and authenticating before any AP beacon is parsed;
+  - Made `send_assoc()` conform to IEEE 802.11 / 802.11n/ac expectations: sets the `Privacy` (`0x0010`) capability bit on protected networks, mirrors `Short Slot Time` (`0x0400`) from the AP beacon, filters out BSS membership selectors (`> 54 Mb/s`, such as HT/VHT/HE/EHT/SAE-H2E) from Supported/Extended Rates so the station never claims HE/EHT membership without HE/EHT IEs, and appends the standard WMM Information Element whenever the AP advertises WMM;
+  - Logs non-sensitive AP security context (`ap_capab`, `rsn_caps`, `wmm`, `akm`, `pmf`, raw `ap_rsn` hex) whenever an AP refuses association (e.g., `status 45`) to speed up router-specific diagnosis.
+
+---
+
+## v2.2.5 (Stable / 稳定版) — 2026-11-25
+
+### 中文
+
+- **Realtek RTL8852CE 切 5 GHz 80 MHz 信道彻底修复（[#32](https://github.com/zheznanohana/nekodrop/issues/32)）**：
+  - 定位到 `winawdl_radio` 在进入会话前将日志级别提高到 `Warn`，导致此前用 `logger->info()` 输出的 `event: peer-channel` 与 `peer sequence` 被全部静默丢弃，RTL8852CE 一直锁死在 2.4 GHz 信道 6（20 MHz）无法切至 5 GHz 信道 44 / 149（80 MHz）；
+  - 改为 `logger->warn()` 并在解析 TLV 18 前剔除尾部 4 字节 FCS，RTL8852CE 现可正常识别 iPhone 5 GHz 信道、记住信道并在按需唤醒时直接启动在 5 GHz 80 MHz，大幅提升传输速率与发现速度。
+- **MediaTek MT7922 / MT7921 归还网卡前执行优雅 WFSYS 复位（[#54](https://github.com/zheznanohana/nekodrop/issues/54)）**：
+  - 此前关闭 AirDrop 时服务直接强杀 `nekodrop-radio-mtk.exe`，导致 `MtkDevice::close()` 中的 `wfsys_reset()` 从未执行，Linux 固件残留在网卡芯片 RAM 中，Windows 重新绑定 MediaTek 官方驱动后偶发「Wi-Fi 不可用 / 找不到网络」；
+  - 现支持通过标准输入发送 `quit` 命令优雅退出（最长等待 2 秒），在把网卡交还给 Windows 前完整执行 `dma_disable()` 与 `wfsys_reset()` 恢复至干净 ROM 状态。
+
+### English
+
+- **Fixed Realtek RTL8852CE 5 GHz 80 MHz channel switching ([#32](https://github.com/zheznanohana/nekodrop/issues/32)):**
+  - `winawdl_radio` raises its logger level to `Warn` before entering `serve_client()`, silently dropping the `logger->info()` lines for `event: peer-channel` and `peer sequence` and leaving RTL8852CE stuck on 2.4 GHz channel 6 (20 MHz);
+  - Switched both notifications to `logger->warn()` and stripped trailing 4-byte FCS before walking AWDL TLV 18, allowing RTL8852CE to move to 5 GHz channel 44 / 149 (80 MHz) and remember it across OnDemand wakes.
+- **Graceful WFSYS reset before MediaTek MT7922 / MT7921 driver handback ([#54](https://github.com/zheznanohana/nekodrop/issues/54)):**
+  - Previously `KillDaemons()` terminated `nekodrop-radio-mtk.exe` immediately without running `MtkDevice::close()` / `wfsys_reset()`, leaving Linux firmware resident in chip RAM and occasionally causing Windows' MediaTek driver to report "Wi-Fi unavailable / no networks found";
+  - `Supervisor` now sends `quit` over stdin and waits up to 2 s for `mtkradio` to run `dma_disable()` + `wfsys_reset()` cleanly before handing the card back to Windows.
+
+---
+
+## v2.2.4 (Stable / 稳定版) — 2026-11-25
+
+### 中文
+
+- **AirDrop `/Discover` & `/Ask` 协议头与混合链接分享修复**：
+  - 为 `/Discover` 与 `/Ask` 的二进制 plist 响应补齐 `Content-Type: application/octet-stream` 头，并在 `/Discover` 响应中返回规范的 `StatusCode`（所有人 `100` / 联系人匹配 `200`）；
+  - 纯链接分享（无文件上传）在回复 `/Ask 200` 时携带 `Connection: close` 避免连接悬挂 30 秒超时；针对 B 站等同时携带 `Files` 与 `Items` 的混合分享，若手机端后续发起附属封面 `/Upload`，服务端正常接收并回复 `200 OK`（且不重复弹出多余通知），缓解手机端显示「失败」的问题。
+- **低占空比 AWDL（2/16 槽位）与 mDNS QU 单播回复优化（[#30](https://github.com/zheznanohana/nekodrop/issues/30)、[#51](https://github.com/zheznanohana/nekodrop/issues/51)）**：
+  - `mdns.py` 支持 RFC 6762 `QU`（单播响应请求）标志：当苹果设备带 `QU` 位查询 `_airdrop._tcp.local` 或主机地址时，除组播外额外向查询端直发单播响应（走 AWDL 802.11 L2 ACK + 重传队列），显著提升对端仅在 2/16 槽位在信道时的发现与解析成功率；
+  - `iwxradio` 将单播重传窗口从 `400 ms` 放宽至 `600 ms`（覆盖超过两个完整的 16 槽位 AWDL 周期），并在 `sender.py` 超时日志中标明具体阶段与端口（`tcp:<port>` / `tls:<port>` / `http:<port>`）便于进一步排查。
+
+### English
+
+- **AirDrop `/Discover` & `/Ask` HTTP headers and mixed link/file share handling:**
+  - Added `Content-Type: application/octet-stream` to `/Discover` and `/Ask` binary plist responses and included `StatusCode` (`100` for Everyone / `200` for contact match) in `/Discover`;
+  - Close pure link-only `/Ask` connections cleanly (`Connection: close`) instead of idling 30 s to timeout; for mixed `Files + Items` app shares (e.g. Bilibili), cleanly accept any follow-up sidecar `/Upload` with `200 OK` without firing a duplicate toast.
+- **Low-duty AWDL (2/16 slots) & mDNS QU unicast reply improvements ([#30](https://github.com/zheznanohana/nekodrop/issues/30), [#51](https://github.com/zheznanohana/nekodrop/issues/51)):**
+  - Added RFC 6762 `QU` unicast-response support in `mdns.py` so queries from Apple peers with the `QU` bit set receive a L2-ACKed unicast reply in addition to multicast;
+  - Extended `iwxradio` unicast resend window from `400 ms` to `600 ms` (> 2 full 16-slot AWDL cycles) and tagged `sender.py` `Unreachable` timeouts with exact phase and port (`tcp:<port>` / `tls:<port>` / `http:<port>`).
+
+---
+
+## v2.2.3 (Stable / 稳定版) — 2026-11-25
+
+### 中文
+
+- **苹果 JPEG 2000（`.jp2`）封面图原生解码**：引入纯托管 .NET 的 `CoreJ2K.Windows` 解码器，解决 Windows WIC 不支持苹果 AirDrop `FileIcon`（`.jp2`）导致 B 站、视频和询问通知不显示封面图的问题。
+- **YouTube 16:9 无黑边封面 & B 站 / YouTube 视频标题显示**：
+  - YouTube 封面改用纯 16:9 接口（优先 `maxresdefault.jpg`，回退 `mqdefault.jpg`），消除此前 `hqdefault.jpg`（4:3）在通知顶部的黑边；
+  - 收到 YouTube / B 站链接时自动获取视频标题与高清宽屏封面（YouTube oEmbed + `16:9` 封面 / B 站页面 OpenGraph 标题与宽屏封面，3.5 秒超时静默降级至本地 `.jp2` 封面），在系统通知与传输历史中直接显示标题与无黑边封面图。
+
+### English
+
+- **Native Apple JPEG 2000 (`.jp2`) `FileIcon` decoding:** Added pure-managed `CoreJ2K.Windows` to decode Apple's `.jp2` AirDrop preview icons (unsupported by Windows WIC), enabling hero cover previews for Bilibili shares, videos, and Ask prompts.
+- **16:9 letterbox-free YouTube covers & video titles:**
+  - Switched YouTube cover fetching to pure 16:9 thumbnails (`maxresdefault.jpg` with `mqdefault.jpg` fallback), removing the black bars from 4:3 `hqdefault.jpg`;
+  - Automatically fetch video titles and HD widescreen covers for YouTube (oEmbed + 16:9) and Bilibili (OpenGraph, with automatic fallback to decoded local `.jp2` `FileIcon` if offline), displaying them in both toast notifications and transfer history.
+
+---
+
+## v2.2.2 (Preview / 预览版) — 2026-11-25
+
+### 中文
+
+- **通知封面大图预览（B 站 / YouTube / 询问通知 / 视频）**：
+  - 提取 AirDrop `/Ask` 中的 `FileIcon` 预览图（支持 JPEG / PNG，自动通过 WIC 转换苹果 JPEG 2000 缩略图）：询问通知在点击接受前就能看到预览图；B 站分享、视频及 HEIC 照片在完成通知里也会显示封面大图。
+  - 收到 YouTube 链接（`youtube.com/watch`、`youtu.be`、`shorts` 等）且发送方未附带 `FileIcon` 时，自动拉取视频封面图（`i.ytimg.com`，2.5 秒超时静默降级）并在通知中预览。
+
+### English
+
+- **Hero cover previews for Bilibili, YouTube, Ask prompts, and videos:**
+  - Extract `FileIcon` preview thumbnails directly from AirDrop `/Ask` payloads (JPEG / PNG, plus WIC conversion for Apple JPEG 2000 thumbnails) so Ask notifications show a preview before accepting, and Bilibili links, videos, and HEIC photos display cover art in completion notifications.
+  - For YouTube links (`youtube.com/watch`, `youtu.be`, `shorts`, etc.) without an attached `FileIcon`, automatically fetch the video's static cover thumbnail from `i.ytimg.com` (2.5 s timeout, silent fallback if offline).
+
+---
+
+## v2.2.1 (Preview / 预览版) — 2026-11-25
+
+### 中文
+
+- **自动同意接收（关闭 / 仅限联系人 / 全部）**：
+  - 设置 → 网络与接收新增 **自动同意接收** 三档切换：关闭（每次询问）、仅限联系人（对自己的设备和 Apple ID 通讯录免询问，由引擎校验联系人哈希）、全部（免询问直接接收所有文件与链接，并弹出带预览图/复制/打开按钮的完成通知）。
+  - 主面板状态胶囊下拉菜单和右键托盘菜单同步提供快捷 **自动同意接收** 开关；询问通知新增 **总是接受** 按钮。
+- **App 链接分享增强（B 站等）**：
+  - 扩展 `airdrop/transfer.py`、`receiver.py`、`engine.py` 与客户端 `.txt` 链接识别：当 App 同时附带封面图和链接（如 B 站分享）或发送含 URL 的纯文本 `.txt` 时，自动提取安全 `http(s)://` 链接并弹出 **打开链接 / 复制链接** 通知。
+- **Apple ID 登录 503 修复（[#42](https://github.com/zheznanohana/nekodrop/issues/42)）**：
+  - 扩展 `scripts/patch-appleid.py`：首轮密码认证遇到 HTTP 503 / 连接中断自动重试（最多 3 次）；二步验证 `/validate` 遇到 HTTP 502/503/504 时自动尝试 Apple AuthKit 备用验证端点 `/auth/verify/trusteddevice/securitycode` 并退避重试。
+- **AX211 / 高碎片内存环境（WSL / Hyper-V / VMware）启动与端口修复（[#30](https://github.com/zheznanohana/nekodrop/issues/30)）**：
+  - 修复 `iwxradio` DMA 扩容预算重复扣减已锁定内存导致空闲 3 GiB 以上仍提前停止扫描的问题，并支持 64 MiB 细粒度尾批扩容（始终为 Windows 保留至少 1 GiB 或 25% 可用内存，切分完立即 `trim()` 归还 99% 以上内存）。
+  - 修复 Windows Hyper-V / WSL 保留端口范围触发 `WinError 10013 (EACCES)` 时 AirDrop 接收端未切换到备用端口（8772–8779）的问题。
+
+### English
+
+- **Auto-accept modes (Off / Contacts / Everyone):**
+  - Added a 3-way **Auto-accept incoming** control in *Settings → Network*: Off (always ask), Contacts (auto-accept your own Apple ID devices & contacts verified by the engine), or Everyone (skip Ask prompts and show a single rich completion toast).
+  - Added a quick **Auto-accept** toggle in the status pill popover and tray menu, plus an **Always accept** button on Ask notifications.
+- **App link sharing (Bilibili, etc.):**
+  - Extended `airdrop/transfer.py`, `receiver.py`, `engine.py`, and client `.txt` detection to safely extract `http(s)://` URLs from mixed file+item asks and small `.txt` shares, showing **Open link / Copy link** notifications.
+- **Apple ID HTTP 503 resilience ([#42](https://github.com/zheznanohana/nekodrop/issues/42)):**
+  - Extended `scripts/patch-appleid.py` to retry transient 503/unreachable errors on the initial password round and fall back to Apple's `/auth/verify/trusteddevice/securitycode` endpoint when `/GsService2/validate` returns 502/503/504.
+- **AX211 / fragmented-RAM (WSL / Hyper-V / VMware) DMA & port fixes ([#30](https://github.com/zheznanohana/nekodrop/issues/30)):**
+  - Fixed `iwxradio`'s DMA pool grow budget double-counting already-locked pages (which stopped scanning at 2 GiB with >3 GiB still free) and enabled partial final batches down to 64 MiB while always keeping at least 1 GiB or 25% of pre-lock free RAM for Windows.
+  - Fixed `_bind_spare` in the AirDrop engine to also fall back to spare ports 8772–8779 on Windows `WinError 10013` (`EACCES`, caused by Hyper-V / WSL excluded port ranges), not only `EADDRINUSE`.
+
+---
+
+## v2.2.0 (Preview / 预览版) — 2026-11-25
+
+### 中文
+
+- **传输历史**：
+  - 主面板底部升级为 `最近收到 / 最近发送` 切换，右侧新增 **全部历史** 入口，打开独立历史窗口（支持按全部 / 收到 / 发送筛选、搜索、一键复制、打开、再次发送与清空），记录持久化保存在 `%LocalAppData%\nekodrop\history.json`（最多保留 200 条）。
+  - 修复此前客户端读取引擎 `stored` 事件字段名不匹配（`files` vs `names`）导致主面板「最近收到」始终为空的问题。
+- **通知栏「复制到剪贴板」与大图预览**（交互思路参考 [DropBridge](https://github.com/ndpyzwy-0w0/DropBridge)）：
+  - 收到图片时，Windows 系统通知支持大图预览（Hero Image）以及 **复制到剪贴板** / **打开文件夹** 按钮；复制图片时同时写入位图（`Bitmap`，微信/QQ 可直接粘贴图片）与文件列表（`FileDrop`，资源管理器可直接粘贴文件），多文件接收支持整批复制到剪贴板。
+  - 收到链接时，通知支持一键 **打开链接** / **复制链接**。
+  - `nekodrop:copy` 协议仅允许访问历史记录或接收目录内的文件，避免外部链接滥用。
+- **App 链接分享增强（B 站等）**：
+  - 扩展 `airdrop/transfer.py`、`receiver.py` 与 `engine.py`：除纯 URL 外，也能从带标题文案的分享内容（如 B 站 App 分享文本+链接）及字典条目中安全提取 `http(s)://` 链接并保存为 `.url`，询问弹窗和雷达气泡会直接显示链接域名（如 `1 个链接 (b23.tv)`）。
+- **HEIC / 实况照片自动转换与格式选项**（实况图/HEIC 自动生成 JPG 副本思路参考 [DropBridge](https://github.com/ndpyzwy-0w0/DropBridge)）：
+  - 设置 → 网络与接收新增 **接收与自动转换** 卡片：支持切换 **照片与视频格式**（`兼容 (JPG)` 让 iPhone 发送前自动转码 / `原格式 (HEIC)` 保留原始 HEIC 与 HEVC），并新增 **收到 HEIC / 实况照片时自动生成 JPG** 开关（通过 Windows WIC 在同目录生成 `.jpg` 副本并保留原文件，同时合并实况照片的 `.HEIC + .MOV` 为单条历史记录和单条通知）。
+- **文档**：合并 [@Yanlyn](https://github.com/Yanlyn) 的 [#58](https://github.com/zheznanohana/nekodrop/pull/58)（Windows + Intel AX201 校园网 eduroam PEAP/MSCHAPv2 基线记录）。
+
+### English
+
+- **Transfer history:**
+  - Upgraded the bottom section of the main panel to a **Received / Sent** switcher with an **All history** button opening a dedicated History window (filter by All / Received / Sent, search, copy to clipboard, open, resend, and clear), persisted to `%LocalAppData%\nekodrop\history.json` (up to 200 entries).
+  - Fixed a field-name mismatch (`files` vs `names`) when reading the engine's `stored` event that left the main panel's "Recently received" list empty.
+- **Toast "Copy to clipboard" & hero image preview** (UX inspired by [DropBridge](https://github.com/ndpyzwy-0w0/DropBridge)):
+  - Received photos now show a hero preview in Windows notifications with **Copy to clipboard** (writing both `Bitmap` for chat apps and `FileDrop` for Explorer) and **Open folder** buttons; multi-file batches copy the entire batch.
+  - Received web links show **Open link** and **Copy link** buttons.
+  - `nekodrop:copy` restricts protocol access to recorded transfers or files inside the configured SaveFolder.
+- **App link sharing (Bilibili, etc.):**
+  - Extended `airdrop/transfer.py`, `receiver.py`, and `engine.py` to safely extract `http(s)://` URLs even when apps wrap links with title text or omit `TransferType.links` on file-less asks, and display the link host (e.g., `1 link(s) (b23.tv)`) in Ask notifications.
+- **HEIC / Live Photo auto-conversion & media format toggle** (sibling JPG copy UX inspired by [DropBridge](https://github.com/ndpyzwy-0w0/DropBridge)):
+  - Added a **Receiving & conversion** card in *Settings → Network*: choose **Compatible (JPG)** vs **Original (HEIC)** media negotiation, and toggle **Auto-create JPG for HEIC / Live Photos** (generates a sibling `.jpg` via Windows WIC while keeping originals intact, and merges Live Photo `.HEIC + .MOV` pairs into a single history entry and notification).
+- **Docs:** Merged [#58](https://github.com/zheznanohana/nekodrop/pull/58) from [@Yanlyn](https://github.com/Yanlyn) (eduroam PEAP/MSCHAPv2 baseline on Windows + Intel AX201).
+
+---
+
+## v2.1.6 (Preview / 预览版)
+
+### 中文
+
+- BE200 / Killer BE1750x：启动 AirDrop 监听时，让固件自己管理接收缓冲，并去掉只在连上路由器后才需要的组播设置。针对 [#53](https://github.com/zheznanohana/nekodrop/issues/53) 刚启动就掉线的问题。
+- BE200 / Killer BE1750x：按固件要求更新 AirDrop 设备地址，等网卡接受后才用新地址收发。
+- AX211：先给需要连续内存的固件和队列留位置，再分配单页缓冲，减少内存碎片导致的启动失败。 [#30](https://github.com/zheznanohana/nekodrop/issues/30)
+- AX201：修正并发模式下部分 5 GHz 信道的 80 MHz 设置，包括信道 140。 [#50](https://github.com/zheznanohana/nekodrop/issues/50)
+
+### English
+
+- BE200 / Killer BE1750x: let firmware manage receive buffering when AirDrop starts listening, and omit multicast configuration meant for an associated Wi‑Fi connection. Addresses the immediate startup failure in [#53](https://github.com/zheznanohana/nekodrop/issues/53).
+- BE200 / Killer BE1750x: switch to the new AirDrop address only after the firmware accepts it.
+- AX211: reserve contiguous memory for firmware and queues before allocating single-page buffers. [#30](https://github.com/zheznanohana/nekodrop/issues/30)
+- AX201: correct 80 MHz setup for additional 5 GHz channels in Concurrent mode, including channel 140. [#50](https://github.com/zheznanohana/nekodrop/issues/50)
+
+---
+
+## v2.1.5 (Preview / 预览版)
+
+### 中文
+
+- Intel 网卡启动时如果遇到固件崩溃，nekodrop 会把网卡交还给 Windows 驱动，省去一轮轮的重启。想再试，可以在窗口里点「重试」。[#50](https://github.com/zheznanohana/nekodrop/issues/50) · [#53](https://github.com/zheznanohana/nekodrop/issues/53)
+
+### English
+
+- If Intel Wi-Fi firmware crashes during startup, nekodrop hands the card back to the Windows driver instead of restarting it repeatedly. Select **Retry** in the window to try again. [#50](https://github.com/zheznanohana/nekodrop/issues/50) · [#53](https://github.com/zheznanohana/nekodrop/issues/53)
+
+---
+
+## v2.1.4 (Preview / 预览版) — 2026-11-25
+
+### 中文
+
+- **隐藏 Wi-Fi**：在「已保存的网络」里点「连接」就能重连，省去重输网络名和密码。Windows 里的手动连接设置照旧。
+- **MT7921 / MT7922**：边联网边用 AirDrop 时，后台 Wi-Fi 扫描会给收发文件让路。扫描过程中也会定期切回 AirDrop 信道。
+- **Apple ID**：提交验证码遇到 HTTP 502、503 或 504 时，会自动重试，最多三次。
+- **Intel BE200 / Killer BE1750x**：修复了导致 AirDrop 反复显示「准备中」的启动超时。
+- **MT7902**：网卡所需内存暂时不足时，程序会等一会儿再重试，避免连续重启。
+- **Intel 网卡**：发送队列会跳过已送达或超过重试期限的帧，让新数据继续发出去。
+- **macOS 设备发现**：修正了 Mac 查询接收端地址时的回复，返回可用的 IPv6 地址。
+- **蓝牙**：Windows 启动蓝牙广播失败时，发送窗口会提示检查蓝牙，或者在对方设备上打开 AirDrop 分享面板。
+
+### English
+
+- **Hidden Wi-Fi:** Select **Connect** next to a saved network to rejoin it without typing the name or password again. Windows networks set to connect manually keep that setting.
+- **MT7921 / MT7922:** Background Wi-Fi scans now yield to AirDrop transfers in Concurrent mode. Scans also return to the AirDrop channel regularly.
+- **Apple ID:** Verification code submissions now retry up to three times if Apple returns HTTP 502, 503, or 504.
+- **Intel BE200 / Killer BE1750x:** Fixed a startup timeout that kept AirDrop stuck on “Getting ready.”
+- **MT7902:** When the card runs short of the memory it needs, nekodrop waits before trying again to avoid back-to-back restarts.
+- **Intel Wi-Fi:** The send queue now skips frames that have already arrived or run out of retries, so fresh data can keep moving.
+- **macOS discovery:** Mac address queries for the receiver now get a corrected reply with its usable IPv6 address.
+- **Bluetooth:** If Windows fails to start Bluetooth advertising, the send window suggests checking Bluetooth or opening the AirDrop share sheet on the other device.
+
+感谢 / Thanks [@sh17632](https://github.com/sh17632) for [#55](https://github.com/zheznanohana/nekodrop/pull/55).
+
+---
+
+## v2.1.3 (Stable / 稳定版) — 2026-11-24
+
+### 中文
+- 修复 Apple ID「退出 / 删除身份」后本机状态未清理干净的 bug：结束可能残留的 `appleid` / `appleid-anisette` 进程，一并清理 `WirDrop\device.txt`、`HKCU\Software\WirDrop` 注册表项及 32 位 `appleid-anisette.exe` 在 `VirtualStore` 中留下的 CoreADI 注册缓存（保留已解压的 `WirDrop\icloud` 避免重复下载 160 MB），并在卸载注销（`--unregister`）时同步清理；避免残留或时钟失步的旧设备凭据导致重登持续报 `-22421`
+- 汇总并稳定化自 `v2.1.1` 以来的更新（含 `v2.1.2`）：MediaTek MT7922 / MT7921（按需 + 5 GHz 同时连 Wi-Fi）、MT7902 同时连 Wi-Fi、Intel BE200 实验性支持、Apple ID `-27952` 自动重试、`Block Ack` 诊断日志
+- 实机验证：Intel AX201（5 GHz 44 信道同卡并发上网，发往 iPhone 846 MB 文件均速 **35.0 MB/s**）与 Apple ID「仅限联系人」登录及证书签发已真机验证可用；BE200、MT7921 及联发科同时连 Wi-Fi 模式仍待真机确认
+
+### English
+- Fix Apple ID "Sign out / remove" leaving stale per-PC Anisette state behind: stops any lingering `appleid` / `appleid-anisette` helpers and also cleans up `WirDrop\device.txt`, `HKCU\Software\WirDrop`, and the 32-bit `appleid-anisette.exe` CoreADI cache under `VirtualStore` (while keeping the unpacked `WirDrop\icloud` runtime to avoid re-downloading 160 MB), with the same cleanup on `--unregister` during uninstall; prevents stale or clock-skewed provisioning state from causing repeated `-22421` sign-in failures
+- Includes all changes since `v2.1.1` (promoted from `v2.1.2`): MediaTek MT7922 / MT7921 (on demand and 5 GHz Concurrent), Concurrent mode on MT7902, experimental Intel BE200, Apple ID `-27952` retry, and `Block Ack` notification diagnostics
+- Verified on hardware: Intel AX201 (Concurrent on 5 GHz channel 44, **35.0 MB/s** average sending an 846 MB file to iPhone) and Apple ID Contacts Only sign-in / certificate issuance confirmed working; BE200, MT7921 and MediaTek Concurrent mode still await hardware confirmation
+
+---
+
+## v2.1.2 (Preview / 预览版) — 2026-11-24
+
+### 中文
+- 新增 MediaTek MT7922 / MT7921（AMD RZ616 / RZ608）支持，按需和同时连 Wi-Fi（仅 5 GHz）（[#40](https://github.com/zheznanohana/nekodrop/pull/40)，感谢 @YiHoooong）
+- 新增 MediaTek MT7902 同时连 Wi-Fi 模式（[#47](https://github.com/zheznanohana/nekodrop/pull/47)，感谢 @DaiJiequn）
+- 新增 Intel BE200（Wi-Fi 7）实验性支持，同时连 Wi-Fi 和按需
+- 修复部分 Apple ID 登录报 -27952 的 bug：自动换新版客户端标识重试一次（[#42](https://github.com/zheznanohana/nekodrop/issues/42)、[#45](https://github.com/zheznanohana/nekodrop/issues/45)）
+- AX210 / AX201：日志记录 Block Ack 通知的去向，排查发送退回单帧的问题（[#39](https://github.com/zheznanohana/nekodrop/issues/39)、[#43](https://github.com/zheznanohana/nekodrop/issues/43)）
+- 以上只在 CI 上编译测试；BE200、MT7921 和两张联发科卡的同时连 Wi-Fi 还没有真机验证
+
+### English
+- New: MediaTek MT7922 / MT7921 (AMD RZ616 / RZ608), on demand and Concurrent (5 GHz only) ([#40](https://github.com/zheznanohana/nekodrop/pull/40), thanks @YiHoooong)
+- New: Concurrent mode for MediaTek MT7902 ([#47](https://github.com/zheznanohana/nekodrop/pull/47), thanks @DaiJiequn)
+- New: experimental Intel BE200 (Wi-Fi 7), Concurrent and on demand
+- Fix Apple ID sign-in failing with -27952 for some accounts: retries once with a newer client identity ([#42](https://github.com/zheznanohana/nekodrop/issues/42), [#45](https://github.com/zheznanohana/nekodrop/issues/45))
+- AX210 / AX201: the log says where Block Ack notifications go, to find why sending falls back to single frames ([#39](https://github.com/zheznanohana/nekodrop/issues/39), [#43](https://github.com/zheznanohana/nekodrop/issues/43))
+- Built and tested on CI only; BE200, MT7921 and Concurrent on both MediaTek cards are not yet verified on hardware
 
 ---
 

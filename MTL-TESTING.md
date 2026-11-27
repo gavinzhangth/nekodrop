@@ -9,7 +9,7 @@
 | 安装、报告、恢复 | 分别运行 `installer/install.ps1`、`report.ps1`、`restore.ps1` 的 `-SelfTest` | 三项通过。使用脚本中的模拟数据。 |
 | Windows 服务 | `dotnet run --project app/service -c Release -- --selftest` | 沙箱内 SDK 目录访问被拒，放行 SDK/NuGet 后 17 个配置、17 个 active，自测通过。启动 SDK 时输出自动创建 ASP.NET Core HTTPS 开发证书；没有执行信任命令。以后设置 `$env:DOTNET_GENERATE_ASPNET_CERTIFICATE='false'`。 |
 
-本机有 VS 18/2022 Community、.NET SDK 8.0.428/10.0.404。系统 SDK 的四个 Include 目录未找到 km/ntddk.h。仓库的完整版发布流程还依赖 winawdl、MinGW、WDK、打包资源等，且签名流程可创建代码签名证书。本表的绿色基线覆盖无线后端和服务，不代表发布包、WiFiCx 或苹果设备测试通过。
+本机有 VS 18/2022 Community、.NET SDK 8.0.428/10.0.404。系统 SDK 的四个 Include 目录未找到 km/ntddk.h。完整打包依赖 winawdl、MinGW、WDK 及打包资源。打包脚本生成文件，安装脚本另有签名和证书操作。
 
 ## M1 离线结果
 
@@ -32,6 +32,10 @@
 ## PHY 接口
 
 83/89 的真实命令表同时声明 PHY_CONTEXT v4 与 DATA_PATH/RLC_CONFIG v2。v4 的 rxchain 字段保留为零，ADD/MODIFY 成功后另发 RLC；REMOVE 和失败路径不发。自测核验命令表、32 字节 RLC 消息和字段偏移。Linux `mvm/phy-ctxt.c:iwl_mvm_phy_ctxt_apply` 和 `fw/api/phy-ctxt.h` 是这些布局的依据。旧 v3 继续走原路径。本项无实际换信道结果。
+
+## 2026-11-27 个人 fork 集成
+
+在原移植分支合并 `4b8e81e`。WiFiCx 内核驱动、Intel 无线进程和服务重新编译。服务目录自测为 25 个配置、23 个 active，两个 MA ID 仍为 inactive。安装、报告、恢复和卸载四个脚本的 `-SelfTest` 通过。Intel 回归同时检查旧 API 68、Bz/Gl 和两份 MA 镜像。全部为离线结果。
 
 ## 逐级实机验收（待批准）
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Which Intel card this is and how to drive it: itlwm's iwx_devices table
  * (transport parameters by PCI device ID) and iwl_dev_info_table (firmware by
- * MAC type, step and radio type). Shipping radios use ForbiddenItlwm API 68.
+ * MAC type, step and radio type). Legacy radios use ForbiddenItlwm API 68; Bz uses linux-firmware.
  * The MA profile identifies an offline linux-firmware test image. */
 #pragma once
 
@@ -15,6 +15,7 @@ struct CardInfo {
   std::string firmware;   /* iwlwifi-*.ucode */
   std::string pnvm;       /* iwlwifi-*.pnvm, AX210 family with a GF radio; else empty */
   bool ax210 = false;     /* AX210 family: gen3 context info, PNVM, gen3 TX/RX formats */
+  bool bz = false;        /* Bz family (BE200): BZ CSR bits, 4B RX completion, 8 KiB BC table, MLD API */
   bool integrated = true; /* CNVi (MAC in the chipset) or discrete */
   uint32_t xtal_latency = 0;
   uint32_t ltr_delay = 0; /* IWX_SOC_FLAGS_LTR_APPLY_DELAY_* */
@@ -35,7 +36,7 @@ constexpr bool rf_cdb(uint32_t rf_id) { return (rf_id >> 28) & 1; }
 
 /* The PCI device IDs nekodrop binds to (the register proxy's INF lists the same). */
 constexpr uint16_t kDeviceIds[] = {0x02F0, 0x06F0, 0x34F0, 0x3DF0, 0x4DF0, 0x43F0, 0xA0F0, 0x2723,
-                                   0x2725, 0x7A70, 0x7AF0, 0x51F0, 0x51F1, 0x54F0, 0x7F70};
+                                   0x2725, 0x7A70, 0x7AF0, 0x51F0, 0x51F1, 0x54F0, 0x7F70, 0x7740};
 
 /* --family <name>: a representative device ID of each family, for a card
  * the user matched to a model by hand (Settings, "Wi-Fi card"). The keys are
@@ -45,8 +46,11 @@ inline uint16_t family_device(const std::string &name) {
   if (name == "ax200") return 0x2723; /* discrete 22000 */
   if (name == "ax210") return 0x2725; /* discrete Ty */
   if (name == "so") return 0x51F0;    /* So CNVi, long-latency (the safe one) */
+  if (name == "be200") return 0x272B; /* discrete Bz/Gl (experimental) */
   return 0;
 }
+
+constexpr bool is_meteor_lake(uint32_t device) { return device == 0x7e40 || device == 0x2729; }
 
 constexpr uint32_t legacy_hw_rev(uint32_t raw) { return (raw & 0xfff0) | ((raw & 3) << 2); }
 
@@ -54,7 +58,7 @@ constexpr uint32_t legacy_hw_rev(uint32_t raw) { return (raw & 0xfff0) | ((raw &
  * A model selected by hand only supplies legacy transport defaults. */
 inline CardInfo select(uint16_t device, uint32_t raw_rev, uint32_t rf_id, uint16_t manual_device = 0) {
   CardInfo c;
-  if (device == 0x7E40 || device == 0x2729) {
+  if (is_meteor_lake(device)) {
     c.name = "Intel Ma (Meteor Lake CNVi)";
     c.ax210 = true;
     if (mac_type(raw_rev) != 0x44) {
@@ -91,6 +95,12 @@ inline CardInfo select(uint16_t device, uint32_t raw_rev, uint32_t rf_id, uint16
   case 0x7A70: case 0x51F1: /* iwl_so_long_latency_imr_trans_cfg (OpenBSD: sc_imr_enabled) */
     c.ax210 = true; c.xtal_latency = 12000; c.ltr_delay = kLtr2500; c.low_latency_xtal = true;
     c.imr = true; break;
+  case 0x272B: /* iwl_gl_mac_cfg: discrete BE200 (Bz family, experimental) */
+    c.ax210 = true; c.bz = true; c.integrated = false;
+    c.xtal_latency = 12000; c.low_latency_xtal = true; break;
+  case 0x7740: /* iwl_bz_mac_cfg: Bz on Arrow Lake (AX203) */
+    c.ax210 = true; c.bz = true;
+    c.xtal_latency = 12000; c.ltr_delay = kLtr2500; c.low_latency_xtal = true; break;
   case 0x2720: c.why = "Intel QnJ (8086:2720): its firmware (QuQnj, API 48) is not shipped upstream"; return c;
   case 0x2726: c.why = "Intel SnJ (8086:2726): its firmware (SoSnj, API 63) is not shipped upstream"; return c;
   default: c.why = "not an Intel Wi-Fi 6/6E card nekodrop knows"; return c;
@@ -100,6 +110,7 @@ inline CardInfo select(uint16_t device, uint32_t raw_rev, uint32_t rf_id, uint16
   const bool jf = rf == 0x105 || rf == 0x108; /* JF2, JF1: Wireless-AC 9560 class radio */
   const bool hr = rf == 0x10A || rf == 0x10C; /* HR2, HR1: Wi-Fi 6 */
   const bool gf = rf == 0x10D;                /* GF: Wi-Fi 6E */
+  const bool fm = rf == 0x112;                /* FM: Wi-Fi 7 (BE200) */
   if (device == 0x2723) {
     c.firmware = "iwlwifi-cc-a0-68.ucode";
     c.name = "Intel(R) Wi-Fi 6 AX200 160MHz";
@@ -117,7 +128,7 @@ inline CardInfo select(uint16_t device, uint32_t raw_rev, uint32_t rf_id, uint16
       c.why = "unknown radio type " + std::to_string(rf) + " on a Qu MAC"; return c;
     }
   } else if (mac == 0x37 || mac == 0x43) { /* So, SoF */
-    if (!c.ax210) { c.why = "an So MAC on a 22000-family device ID"; return c; }
+    if (!c.ax210 || c.bz) { c.why = "an So MAC on a non-AX210 device ID"; return c; }
     if (gf && rf_cdb(rf_id)) {
       c.firmware = "iwlwifi-so-a0-gf4-a0-68.ucode"; c.pnvm = "iwlwifi-so-a0-gf4-a0.pnvm";
       c.name = "Intel(R) Wi-Fi 6E AX411 160MHz";
@@ -136,6 +147,30 @@ inline CardInfo select(uint16_t device, uint32_t raw_rev, uint32_t rf_id, uint16
   } else if (mac == 0x42 && device == 0x2725) { /* Ty: the discrete AX210 */
     c.firmware = "iwlwifi-ty-a0-gf-a0-68.ucode"; c.pnvm = "iwlwifi-ty-a0-gf-a0.pnvm";
     c.name = "Intel(R) Wi-Fi 6E AX210 160MHz";
+  } else if (mac == 0x47 && device == 0x272B) { /* Gl: the discrete BE200 (Bz family, experimental) */
+    if (fm) {
+      c.firmware = "iwlwifi-gl-c0-fm-c0-100.ucode";
+      c.name = "Intel(R) Wi-Fi 7 BE200 320MHz";
+    } else {
+      c.why = "unknown radio type " + std::to_string(rf) + " on a Gl MAC"; return c;
+    }
+  } else if (c.bz) { /* Bz MAC (0x46) on the Arrow Lake AX203 (device 0x7740) */
+    if (mac != 0x46) {
+      c.why = "a non-Bz MAC (" + std::to_string(mac) + ") on a Bz device ID";
+      return c;
+    }
+    if (!hr) {
+      c.why = "Bz with RF type " + std::to_string(rf) + ", only the HR radio (AX203) is ported";
+      return c;
+    }
+    /* Intel's Bz firmware for the HR radio. The file's "100" is the packaging
+     * version; its core is 97, the newest published for this RF. It brings its
+     * own image loader (IML). A PNVM ships as iwlwifi-bz-b0-hr-b0.pnvm and is
+     * loaded after ALIVE (Linux iwl_mld_run_fw_init_sequence). */
+    c.firmware = "iwlwifi-bz-b0-hr-b0-100.ucode";
+    c.pnvm = "iwlwifi-bz-b0-hr-b0.pnvm";
+    c.name = "Intel(R) Wi-Fi 6 AX203";
+    c.tested = true; /* verified bidirectionally on Arrow Lake AX203 (v2.2.15, PR #90 / #84) */
   } else {
     c.why = "MAC type " + std::to_string(mac) + " on device " + std::to_string(device) +
             " has no firmware upstream";

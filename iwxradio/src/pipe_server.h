@@ -19,12 +19,14 @@
 #include <vector>
 
 #include "radio_link.h"
+#include "radio_shm.h"
 
 class PipeServer {
 public:
   /* `stopping` is polled while an operation waits, so a blocked read or
    * connect ends soon after the daemon is asked to stop. */
-  PipeServer(const std::string &name, std::function<bool()> stopping)
+  PipeServer(const std::string &name, std::function<bool()> stopping,
+             DWORD buffer_bytes = kBufferBytes)
       : _stopping(std::move(stopping)) {
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
     PSECURITY_DESCRIPTOR sd = nullptr;
@@ -36,7 +38,7 @@ public:
                                      FILE_FLAG_FIRST_PIPE_INSTANCE,
                                  PIPE_TYPE_BYTE | PIPE_READMODE_BYTE |
                                      PIPE_REJECT_REMOTE_CLIENTS,
-                                 1, kBufferBytes, kBufferBytes, 0, &sa);
+                                 1, buffer_bytes, buffer_bytes, 0, &sa);
       LocalFree(sd);
     }
     _read_event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -52,6 +54,9 @@ public:
 
   bool valid() const { return _handle != INVALID_HANDLE_VALUE; }
   bool connected() const { return _connected; }
+  bool shm_active() const { return _shm.active(); }
+  uint8_t shm_cap_flag() const { return _shm.cap_flag(); }
+  bool pop_shm_tx(std::vector<uint8_t> &out) { return _connected && _shm.pop_tx(out); }
 
   /* A client that connected and already left still counts as connected here:
    * its departure shows up as a failed first read. */
@@ -67,6 +72,7 @@ public:
         return false;
       }
     }
+    _shm.reset();
     _connected = true;
     return true;
   }
@@ -117,10 +123,14 @@ public:
     return write_all(_out.data(), static_cast<DWORD>(_out.size()));
   }
 
-  /* Appends a framed packet into the RX batch buffer; flushes automatically
-   * once >= 32 KiB accumulate so one dev.poll() burst becomes one WriteFile. */
+  /* Appends a framed packet into the RX data plane: zero-copy shared-memory
+   * ring when the client enabled SHM, otherwise batched over the Named Pipe. */
   bool queue_send(radio_link_type type, std::span<const uint8_t> payload) {
     if (!_connected) return false;
+    if (type == RADIO_LINK_RX && _shm.client_ready()) {
+      (void)_shm.push_rx(payload.data(), static_cast<uint32_t>(payload.size()), false);
+      return true;
+    }
     std::lock_guard<std::mutex> lock(_write_mutex);
     const radio_link_header header{static_cast<uint16_t>(type), 0,
                                    static_cast<uint32_t>(payload.size())};
@@ -139,11 +149,46 @@ public:
 
   bool flush_send() {
     if (!_connected) return false;
+    if (_shm.client_ready()) {
+      _shm.wake_rx();
+      return true;
+    }
     std::lock_guard<std::mutex> lock(_write_mutex);
     if (_rx_batch.empty()) return true;
     const bool ok = write_all(_rx_batch.data(), static_cast<DWORD>(_rx_batch.size()));
     _rx_batch.clear();
     return ok;
+  }
+
+  /* Writes a pre-framed batch of radio_link messages; routes RADIO_LINK_RX
+   * through shared memory when active so callers get zero-pipe RX for free. */
+  bool send_raw(std::span<const uint8_t> bytes) {
+    if (!_connected) return false;
+    if (bytes.empty()) return true;
+    if (_shm.client_ready()) {
+      size_t off = 0;
+      bool pushed = false;
+      while (off + sizeof(radio_link_header) <= bytes.size()) {
+        radio_link_header hdr{};
+        std::memcpy(&hdr, bytes.data() + off, sizeof(hdr));
+        off += sizeof(hdr);
+        if (off + hdr.length > bytes.size()) break;
+        if (hdr.type == RADIO_LINK_RX) {
+          (void)_shm.push_rx(bytes.data() + off, hdr.length, false);
+          pushed = true;
+        }
+        off += hdr.length;
+      }
+      if (pushed) _shm.wake_rx();
+      return true;
+    }
+    std::lock_guard<std::mutex> lock(_write_mutex);
+    if (!_rx_batch.empty()) {
+      const bool ok = write_all(_rx_batch.data(), static_cast<DWORD>(_rx_batch.size()));
+      _rx_batch.clear();
+      if (!ok) return false;
+    }
+    return write_all(bytes.data(), static_cast<DWORD>(bytes.size()));
   }
 
 private:
@@ -206,4 +251,5 @@ private:
   std::vector<uint8_t> _rx_batch; /* under _write_mutex */
   std::vector<uint8_t> _in = std::vector<uint8_t>(kBufferBytes);
   DWORD _taken = 0, _filled = 0;
+  RadioShmServer _shm;
 };

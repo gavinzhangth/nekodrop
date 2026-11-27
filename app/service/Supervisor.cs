@@ -37,14 +37,20 @@ public sealed class Supervisor : IDisposable
     string _staSsid = "", _wifiError = "";
     (string Ssid, string? Password, bool? Auto)? _pendingConnect;
     int _pendingScans; // scans that missed the pending network so far
+    int _mtkBackgroundScans; // repeated MT792x off-channel scans while Wi-Fi is down
+    string? _mtkBackgroundScanSsid;
+    readonly HashSet<string> _hiddenProbed = [];
     static readonly TimeSpan StaleScan = TimeSpan.FromSeconds(20);
     string _detail = "";
     bool _wanted;
+    bool _earlyFirmwareError, _holdFirmwareRetry;
     DateTime _lastUse = DateTime.UtcNow, _lastData = DateTime.UtcNow, _startedAt;
     long _rxToUs;
     int _restarts;
     /// <summary>When the next restart may run after the radio found no contiguous DMA memory (#30).</summary>
     DateTime _retryAt = DateTime.MinValue;
+    /// <summary>After giving up on DMA memory, automatic wake-ups wait until then (#94).</summary>
+    DateTime _dmaHoldUntil = DateTime.MinValue;
     CancellationTokenSource _cts = new();
 
     public RadioState State { get; private set; } = RadioState.Off;
@@ -67,7 +73,16 @@ public sealed class Supervisor : IDisposable
     /// card whose radio has no station, which runs on demand. For every Intel
     /// card this is _cfg.Mode. The snapshot keeps reporting the user's choice.
     /// </summary>
-    NetMode EffectiveMode() => CardCatalog.EffectiveMode(_cfg.Mode, _caps);
+    NetMode EffectiveMode()
+    {
+        var mode = CardCatalog.EffectiveMode(_cfg.Mode, _caps);
+        /* Concurrent mode cannot join this Wi-Fi (#97): Windows keeps the card, AirDrop runs on demand. */
+        return mode == NetMode.Concurrent && _fallbackReason != "" ? NetMode.OnDemand : mode;
+    }
+
+    /// <summary>Why Concurrent mode runs on demand this session ("" when it does not): an unsupported network's reason.</summary>
+    string _fallbackReason = "";
+    static readonly TimeSpan UnsupportedMemory = TimeSpan.FromDays(7);
 
     public JsonObject Snapshot()
     {
@@ -85,6 +100,11 @@ public sealed class Supervisor : IDisposable
                 ["country"] = _cfg.Country,
                 ["fastUnlock"] = _cfg.FastUnlock,
                 ["coexPlan"] = _cfg.CoexPlan,
+                ["highThroughput"] = _cfg.HighThroughput,
+                ["dataPlaneAccel"] = _cfg.DataPlaneAccel,
+                ["stationWifi6"] = _cfg.StationWifi6,
+                ["keepWindowsMac"] = _cfg.KeepWindowsMac,
+                ["quickReleaseOnDemand"] = _cfg.QuickReleaseOnDemand,
                 ["card"] = _cardLabel,
                 ["manualCard"] = _cfg.ManualCard,
                 ["manualModel"] = _cfg.ManualModel,
@@ -93,6 +113,7 @@ public sealed class Supervisor : IDisposable
                 ["ssid"] = _staSsid,
                 ["scanning"] = _scanBusy,
                 ["wifiError"] = _wifiError,
+                ["concurrentFallback"] = _fallbackReason,
                 ["networks"] = new JsonArray(_scan.Select(n =>
                 {
                     var c = (JsonObject)n.DeepClone();
@@ -103,7 +124,7 @@ public sealed class Supervisor : IDisposable
                     return (JsonNode)c;
                 }).ToArray()),
                 ["known"] = new JsonArray(_known.All().Select(k =>
-                    (JsonNode)new JsonObject { ["ssid"] = k.Ssid, ["auto"] = k.AutoConnect }).ToArray()),
+                    (JsonNode)new JsonObject { ["ssid"] = k.Ssid, ["auto"] = k.AutoConnect, ["hidden"] = k.Hidden }).ToArray()),
             };
         }
     }
@@ -209,11 +230,63 @@ public sealed class Supervisor : IDisposable
 
     public void SetMode(NetMode mode)
     {
-        lock (_lock) { _cfg.Mode = mode; _cfg.Save(); }
+        lock (_lock)
+        {
+            _cfg.Mode = mode;
+            /* Choosing a mode tries again: the router may have been changed to WPA2-AES. */
+            _fallbackReason = "";
+            _cfg.UnsupportedNetworks.Clear();
+            _cfg.Save();
+        }
         Say($"mode: {mode}");
         // Saved as chosen; a card without a station runs Concurrent on demand.
         if (EffectiveMode() == NetMode.Concurrent) Start("mode changed");
         else Stop("mode changed", giveBack: true);
+        Publish();
+    }
+
+    /// <summary>
+    /// Cleans up any legacy TAP NetworkAddress override left by v2.3.5/v2.3.6 (#96).
+    /// Windows' Wi-Fi MAC is now carried in sta.conf (`mac=...`) and translated at
+    /// the TAP boundary so factory OUI MACs work without tap-windows6 rejecting them.
+    /// </summary>
+    void EnsureTapMac()
+    {
+        bool applied;
+        lock (_lock) applied = _cfg.TapMacApplied;
+        if (!applied) return;
+        var why = TapMac.Apply(null);
+        if (why == "") lock (_lock) { _cfg.TapMacApplied = false; _cfg.Save(); }
+        Say(why == "" ? "Wi-Fi: reset legacy TAP MAC override (air MAC translation is used instead)"
+                      : "Wi-Fi: could not reset legacy TAP MAC override: " + why);
+    }
+
+    /// <summary>Concurrent mode shows the router Windows' Wi-Fi MAC address (#96); a running radio restarts.</summary>
+    public void SetKeepWindowsMac(bool on)
+    {
+        lock (_lock)
+        {
+            if (_cfg.KeepWindowsMac == on) return;
+            _cfg.KeepWindowsMac = on;
+            _cfg.Save();
+        }
+        Say($"Wi-Fi: use Windows' MAC address: {(on ? "on" : "off")}");
+        if (State is RadioState.On or RadioState.Starting)
+            _ = Task.Run(() => Relaunch(_channel == 0 ? _cfg.StartChannel : _channel));
+        Publish();
+    }
+
+    /// <summary>In on-demand mode, give the Wi-Fi card back a few seconds after a transfer completes (#96).</summary>
+    public void SetQuickReleaseOnDemand(bool on)
+    {
+        lock (_lock)
+        {
+            if (_cfg.QuickReleaseOnDemand == on) return;
+            _cfg.QuickReleaseOnDemand = on;
+            _cfg.Save();
+            if (!on) _quickReleaseAt = DateTime.MinValue;
+        }
+        Say($"on-demand quick release after transfer: {(on ? "on" : "off")}");
         Publish();
     }
 
@@ -247,6 +320,59 @@ public sealed class Supervisor : IDisposable
         Publish();
     }
 
+    /// <summary>Experimental high-throughput mode (AWDL HE80 TLV 12 + MTU 1500, #65); a running daemon restarts to take it.</summary>
+    public void SetHighThroughput(bool on)
+    {
+        lock (_lock)
+        {
+            if (_cfg.HighThroughput == on) return;
+            _cfg.HighThroughput = on;
+            _cfg.Save();
+        }
+        Say($"experimental high-throughput mode (HE80 + MTU 1500): {(on ? "on" : "off")}");
+        if (State is RadioState.On or RadioState.Starting)
+            _ = Task.Run(() => Relaunch(_channel == 0 ? _cfg.StartChannel : _channel));
+        Publish();
+    }
+
+    /// <summary>
+    /// Experimental station data-plane acceleration: RX Block Ack reordering
+    /// (sta.conf ba=1) and two TAP writer threads (tap_writers=2). Off makes
+    /// the AP fall back to single frames and writes TAP on the RX thread;
+    /// a running radio restarts to take the change.
+    /// </summary>
+    public void SetDataPlaneAccel(bool on)
+    {
+        lock (_lock)
+        {
+            if (_cfg.DataPlaneAccel == on) return;
+            _cfg.DataPlaneAccel = on;
+            _cfg.Save();
+        }
+        Say($"experimental data-plane acceleration: {(on ? "on" : "off")}");
+        if (State is RadioState.On or RadioState.Starting)
+            _ = Task.Run(() => Relaunch(_channel == 0 ? _cfg.StartChannel : _channel));
+        Publish();
+    }
+
+    /// <summary>
+    /// Experimental Wi-Fi 6 for nekodrop's own Wi-Fi connection (sta.conf he=1).
+    /// A running radio restarts so the station rejoins with or without HE.
+    /// </summary>
+    public void SetStationWifi6(bool on)
+    {
+        lock (_lock)
+        {
+            if (_cfg.StationWifi6 == on) return;
+            _cfg.StationWifi6 = on;
+            _cfg.Save();
+        }
+        Say($"experimental Wi-Fi 6 for the station: {(on ? "on" : "off")}");
+        if (State is RadioState.On or RadioState.Starting)
+            _ = Task.Run(() => Relaunch(_channel == 0 ? _cfg.StartChannel : _channel));
+        Publish();
+    }
+
     /// <summary>
     /// The user's manual card choice (Settings): a PCI hardware ID and a
     /// CardCatalog.ManualModels key, or "" and "" for automatic. Used only for a
@@ -272,14 +398,49 @@ public sealed class Supervisor : IDisposable
         return "";
     }
 
+    DateTime _quickReleaseAt = DateTime.MinValue;
+    DateTime _quickReleaseCooldownUntil = DateTime.MinValue;
+
     /// <summary>The client wants AirDrop now (opened the window, a phone nearby is sharing).</summary>
-    public void Wake()
+    public void Wake(bool retry = false, bool fromBle = false)
     {
+        lock (_lock)
+        {
+            if (_holdFirmwareRetry && !retry) return;
+            var now = DateTime.UtcNow;
+            /* After quick release in on-demand mode, ignore passive BLE wake-ups
+             * briefly so a nearby unlocked iPad does not take the card right back (#96). */
+            if (fromBle && !retry && now < _quickReleaseCooldownUntil) return;
+            /* Out of DMA memory (#94): a wake-up (a phone sharing nearby, every second
+             * or so) restarted the radio at once and reset the back-off, so it retried
+             * several times a second, each try locking gigabytes of pages to look for
+             * low ones. The watchdog restarts when the back-off is over. */
+            if (!retry && ((_retryAt != DateTime.MinValue && now < _retryAt) || now < _dmaHoldUntil))
+            {
+                _lastUse = now;
+                return;
+            }
+            if (!fromBle) _quickReleaseAt = DateTime.MinValue;
+        }
         _lastUse = DateTime.UtcNow;
         if (_cfg.Mode != NetMode.Off) Start("woken");
     }
 
-    public void Touch() => _lastUse = DateTime.UtcNow;
+    public void Touch()
+    {
+        lock (_lock) _quickReleaseAt = DateTime.MinValue;
+        _lastUse = DateTime.UtcNow;
+    }
+
+    /// <summary>An AirDrop transfer finished: release the card soon when on-demand quick release is on (#96).</summary>
+    public void TransferDone()
+    {
+        lock (_lock)
+        {
+            if (EffectiveMode() == NetMode.OnDemand && State == RadioState.On && _cfg.QuickReleaseOnDemand)
+                _quickReleaseAt = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        }
+    }
 
     public void Start(string why)
     {
@@ -287,6 +448,7 @@ public sealed class Supervisor : IDisposable
         {
             if (_wanted && State is RadioState.On or RadioState.Starting) return;
             _wanted = true;
+            _holdFirmwareRetry = false;
             _restarts = 0;
             _retryAt = DateTime.MinValue;
         }
@@ -308,7 +470,7 @@ public sealed class Supervisor : IDisposable
         try
         {
             KillDaemons();
-            if (giveBack) EnsureVendorDriver();
+            if (giveBack) EnsureVendorDriver(reconnect: true);
             lock (_lock) { State = RadioState.Off; _wifi = ""; _channel = 0; }
         }
         finally { _launchGate.Release(); }
@@ -332,10 +494,13 @@ public sealed class Supervisor : IDisposable
         lock (_lock)
         {
             State = RadioState.Starting; _channel = channel; _detail = "";
+            _earlyFirmwareError = false;
             // A scan the old radio never finished must not block auto-connect forever (Codex review #29).
             _scanBusy = false;
             _wantBootScan = false;
+            _mtkBackgroundScanSsid = null;
             _channelOpen = false;
+            _hiddenProbed.Clear();
             _launchGen++;
             _scanPending = [];
         }
@@ -358,10 +523,26 @@ public sealed class Supervisor : IDisposable
                     }
                     catch (Exception e) { Say("Wi-Fi: could not read Windows' saved networks: " + e.Message); }
                 }
+                if (cardFree && TapMac.WindowsWifiMac() is { } windowsMac && windowsMac != _cfg.WindowsMac)
+                    lock (_lock) { _cfg.WindowsMac = windowsMac; _cfg.Save(); }
                 // The user's choice wins over what Windows was connected to.
                 var fresh = cardFree && !_userChose && !_userOff ? Wlan.Current(out why) : null;
                 // Not beside a wired connection: that left two default routes (issue #1).
                 var wired = fresh is null && _net is null && !_userChose && Wlan.WiredUp();
+                string? knownBad = null;
+                lock (_lock)
+                    if (fresh is not null && _cfg.UnsupportedNetworks.TryGetValue(fresh.Ssid, out var bad))
+                    {
+                        if (DateTime.UtcNow - bad.SeenUtc < UnsupportedMemory) knownBad = bad.Reason;
+                        else { _cfg.UnsupportedNetworks.Remove(fresh.Ssid); _cfg.Save(); }
+                    }
+                if (knownBad is not null)
+                {
+                    Say($"Wi-Fi: \"{fresh!.Ssid}\" cannot be joined beside AirDrop ({knownBad}); Windows keeps the card and AirDrop runs on demand");
+                    lock (_lock) { _fallbackReason = knownBad; _wanted = false; State = RadioState.Off; }
+                    Publish();
+                    return;
+                }
                 if (wired) Say("Wi-Fi: a wired connection is up; not joining a saved network on its own");
                 // If Windows is already in the middle of connecting at boot, wait briefly
                 // instead of cutting it off; never call WlanConnect across saved profiles
@@ -393,8 +574,11 @@ public sealed class Supervisor : IDisposable
                 lock (_lock) _staSsid = net?.Ssid ?? "";
                 if (net is not null && (net.Open || net.Passphrase is not null || net.PskHex is not null))
                 {
-                    staConf = Wlan.WriteStaConfig(net);
-                    Say($"Wi-Fi: joining \"{net.Ssid}\" ({net.Security}, channel {net.Channel}) beside AirDrop");
+                    string? staMac;
+                    lock (_lock) staMac = _cfg.KeepWindowsMac ? TapMac.FormatColon(_cfg.WindowsMac) : null;
+                    staConf = Wlan.WriteStaConfig(net, _cfg.DataPlaneAccel, _cfg.StationWifi6, staMac);
+                    Say($"Wi-Fi: joining \"{net.Ssid}\" ({net.Security}, channel {net.Channel}) beside AirDrop" +
+                        (staMac is not null ? " (using Windows' Wi-Fi MAC address)" : ""));
                 }
                 else if (net is null && !wired && !_userOff && !_userChose &&
                          why is "Wi-Fi is not connected" or "no WLAN interface" or "" &&
@@ -419,14 +603,18 @@ public sealed class Supervisor : IDisposable
             if (!kernel) TakeCard();
             else if (Card.Find() is { } kc) { _profile = kc.Profile; _caps = kc.Profile.Capabilities; }
             if (!_wanted) { lock (_lock) State = RadioState.Off; Publish(); return; }
+            if (!kernel && EffectiveMode() == NetMode.Concurrent) EnsureTapMac();
             var launch = CardCatalog.BuildRadioLaunch(_profile, channel, kernel, _cfg.Country, staConf, true, _cfg.FastUnlock,
-                                                      _cfg.CoexPlan, btCoexBalanced: true);
-            _radio = Spawn(Path.Combine(_root, "radio", launch.ExeName), launch.Args, OnRadioLine);
+                                                      _cfg.CoexPlan, btCoexBalanced: true, highThroughput: _cfg.HighThroughput);
             _startedAt = DateTime.UtcNow;
+            _radio = Spawn(Path.Combine(_root, "radio", launch.ExeName), launch.Args, OnRadioLine);
             // awdld connects to the radio's pipe; give the firmware time to boot.
             for (int i = 0; i < 100 && State == RadioState.Starting && _radio is { HasExited: false }; i++) Thread.Sleep(100);
             if (_radio is null || _radio.HasExited) throw new InvalidOperationException("the radio exited during bring-up: " + _detail);
-            _awdld = Spawn(Path.Combine(_root, "awdl", "awdld.exe"), ["-c", channel.ToString()], OnAwdldLine);
+            string[] awdlArgs = _cfg.HighThroughput
+                ? ["-c", channel.ToString(), "-H", "-M", "1500"]
+                : ["-c", channel.ToString()];
+            _awdld = Spawn(Path.Combine(_root, "awdl", "awdld.exe"), awdlArgs, OnAwdldLine);
         }
         catch (Exception e)
         {
@@ -497,20 +685,30 @@ public sealed class Supervisor : IDisposable
         var text = at >= 0 ? line[(at + 7)..] : line;
         if (text.StartsWith("ready on channel", StringComparison.Ordinal))
         {
-            bool bootScan;
+            bool bootScan, bootBackground;
             lock (_lock)
             {
                 State = RadioState.On;
                 bootScan = _wantBootScan;
+                bootBackground = _pendingConnect is null;
                 _wantBootScan = false;
                 if (bootScan) _wifiDownSince = DateTime.MinValue;
             }
             Publish();
-            if (bootScan) WifiScan();
+            if (bootScan) WifiScan(background: bootBackground);
         }
         else if (text.StartsWith("bring-up failed: ", StringComparison.Ordinal))
         {
             lock (_lock) _detail = text[17..];
+        }
+        else if (text.StartsWith("firmware/DMA error:", StringComparison.Ordinal))
+        {
+            // BE200 #53 reports this as soon as it says ready. AX201 #50
+            // reached the same fatal path during its first Wi-Fi association.
+            lock (_lock)
+                if (_profile.Backend == RadioBackendKind.Iwx &&
+                    DateTime.UtcNow - _startedAt <= TimeSpan.FromSeconds(30))
+                    _earlyFirmwareError = true;
         }
         else if (text.StartsWith("rx: ", StringComparison.Ordinal))
         {
@@ -583,10 +781,46 @@ public sealed class Supervisor : IDisposable
                     });
                 }
                 break;
+            case "wifi-unsupported":
+            {
+                /* The network's security cannot be joined (#97). If it is the one
+                 * Windows was on (not one the user picked in nekodrop), give the
+                 * card back so the PC stays online, and remember the network. */
+                string ssid;
+                bool fallback;
+                lock (_lock)
+                {
+                    ssid = _staSsid;
+                    _wifiError = "unsupported-network:" + value;
+                    fallback = !_userChose && ssid != "" && EffectiveMode() == NetMode.Concurrent;
+                    if (fallback)
+                    {
+                        _cfg.UnsupportedNetworks[ssid] = new UnsupportedNetwork { Reason = value, SeenUtc = DateTime.UtcNow };
+                        _cfg.Save();
+                        _fallbackReason = value;
+                    }
+                }
+                Say($"Wi-Fi: \"{ssid}\" cannot be joined beside AirDrop ({value})" +
+                    (fallback ? "; giving the card back to Windows, AirDrop runs on demand" : ""));
+                if (fallback) _ = Task.Run(() => Stop("unsupported Wi-Fi security", giveBack: true));
+                Publish();
+                break;
+            }
+            case "wifi-yield":
+                // The radio pauses the station during AirDrop transfers: the
+                // gateway cannot answer then, and the probe must not rejoin.
+                // A pause lasts at most 20 s, so "on" needs no "off" to expire.
+                lock (_lock) _yieldUntil = DateTime.UtcNow + (value == "on" ? YieldGrace * 2 : YieldGrace);
+                break;
             case "wifi":
                 lock (_lock)
                 {
-                    if (value == "connected") { _wifiDownSince = DateTime.MaxValue; _wifiError = ""; }
+                    if (value == "connected")
+                    {
+                        _wifiDownSince = DateTime.MaxValue;
+                        _wifiError = "";
+                        _mtkBackgroundScans = 0;
+                    }
                     else if (_wifi == "connected" || _wifiDownSince == DateTime.MaxValue) _wifiDownSince = DateTime.UtcNow;
                     _wifi = value;
                 }
@@ -640,10 +874,34 @@ public sealed class Supervisor : IDisposable
                         .OrderByDescending(n => (int?)n["dbm"] ?? -127).ToList();
                     _scanPending = [];
                     _scanBusy = false;
+                    _mtkBackgroundScanSsid = null;
                     _scanAt = DateTime.UtcNow;
                 }
                 Publish();
                 _ = Task.Run(AfterScan);
+                break;
+            case "scan-interrupted":
+                string? pendingSsid = null;
+                lock (_lock)
+                {
+                    _scanPending = [];
+                    _scanBusy = false;
+                    _scanAt = DateTime.UtcNow;
+                    if (_mtkBackgroundScanSsid is { } hidden) _hiddenProbed.Remove(hidden);
+                    _mtkBackgroundScanSsid = null;
+                    if (value == "air-drop")
+                    {
+                        pendingSsid = _pendingConnect?.Ssid;
+                    }
+                    else if (_pendingConnect is not null)
+                    {
+                        _pendingConnect = null;
+                        _pendingScans = 0;
+                        _wifiError = "could not return to the AirDrop channel during the scan";
+                    }
+                }
+                Publish();
+                if (pendingSsid is not null) WifiScan(pendingSsid);
                 break;
         }
     }
@@ -702,11 +960,32 @@ public sealed class Supervisor : IDisposable
             if ((radioDown || awdldDown || startStuck) && (State != RadioState.Starting || startStuck) &&
                 _launchGate.CurrentCount > 0)
             {
+                bool firmwareFault;
+                lock (_lock)
+                {
+                    firmwareFault = _earlyFirmwareError;
+                    if (firmwareFault) _holdFirmwareRetry = true;
+                }
+                if (firmwareFault)
+                {
+                    Stop("firmware error during startup; restoring the Windows driver", giveBack: true);
+                    lock (_lock)
+                    {
+                        State = RadioState.Error;
+                        _detail = "The Wi-Fi firmware stopped during startup. Select Retry to try again.";
+                    }
+                    Publish();
+                    continue;
+                }
                 // Out of contiguous DMA memory (#30): six restarts 2.7 s apart all failed
                 // the same way, while a start 16 s or 90 s later worked. Back off 5, 10, 20,
                 // 30, 30 s before each restart, so Windows has time to free memory; every
                 // other failure restarts at once as before.
-                if ((_detail ?? "").Contains("out of DMA memory") && _restarts < 5)
+                // The MT7902 reports the same transient condition using a different
+                // diagnostic (#52): it needs lockable pages below 4 GiB.
+                var dmaShortage = _detail.Contains("out of DMA memory", StringComparison.OrdinalIgnoreCase) ||
+                                  _detail.Contains("DMA memory below 4 GiB: only", StringComparison.OrdinalIgnoreCase);
+                if (dmaShortage && _restarts < 5)
                 {
                     if (_retryAt == DateTime.MinValue)
                     {
@@ -720,6 +999,7 @@ public sealed class Supervisor : IDisposable
                 _retryAt = DateTime.MinValue;
                 if (++_restarts > 5)
                 {
+                    if (dmaShortage) lock (_lock) _dmaHoldUntil = DateTime.UtcNow + TimeSpan.FromSeconds(60);
                     Say("the radio keeps failing; giving the card back");
                     Stop("too many failures", giveBack: true);
                     lock (_lock) { State = RadioState.Error; _detail = "the radio keeps failing"; }
@@ -734,11 +1014,36 @@ public sealed class Supervisor : IDisposable
                 _restarts = 0;
             }
             // Wi-Fi down for a while: look for a known network to join.
+            var now = DateTime.UtcNow;
+            var mtk = _profile.Backend == RadioBackendKind.MtkRadio;
+            // A full MT792x scan takes the radio away from AWDL for ~10 seconds
+            // (#54, #56). Don't start automatic retries during a transfer; if
+            // no network joins, back off instead of breaking sync every 40 s.
+            // An explicit Wi-Fi scan or connect is still available in the UI.
+            var scanDelay = mtk ? Math.Min(300, 30 << Math.Min(_mtkBackgroundScans, 4)) : 30;
             if (EffectiveMode() == NetMode.Concurrent && State == RadioState.On && !_userOff && _wifi != "connected" &&
-                !_scanBusy && DateTime.UtcNow - _wifiDownSince > TimeSpan.FromSeconds(20) &&
-                DateTime.UtcNow - _scanAt > TimeSpan.FromSeconds(30) && !Wlan.WiredUp())
-                WifiScan();
-            if (EffectiveMode() == NetMode.OnDemand && State == RadioState.On &&
+                !_scanBusy && now - _wifiDownSince > TimeSpan.FromSeconds(20) &&
+                now - _scanAt > TimeSpan.FromSeconds(scanDelay) &&
+                (!mtk || (now - _lastUse > TimeSpan.FromSeconds(10) &&
+                          _known.All().Any(k => k is { HasKey: true, AutoConnect: true }))) &&
+                !Wlan.WiredUp())
+            {
+                if (mtk && _mtkBackgroundScans < 4) _mtkBackgroundScans++;
+                WifiScan(background: true);
+            }
+            bool doQuickRelease = false;
+            lock (_lock)
+            {
+                if (_quickReleaseAt != DateTime.MinValue && DateTime.UtcNow >= _quickReleaseAt)
+                {
+                    _quickReleaseAt = DateTime.MinValue;
+                    doQuickRelease = EffectiveMode() == NetMode.OnDemand && State == RadioState.On && _cfg.QuickReleaseOnDemand;
+                    if (doQuickRelease) _quickReleaseCooldownUntil = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+                }
+            }
+            if (doQuickRelease)
+                Stop("transfer done (quick release)", giveBack: true);
+            else if (EffectiveMode() == NetMode.OnDemand && State == RadioState.On &&
                 DateTime.UtcNow - _lastUse > TimeSpan.FromSeconds(_cfg.IdleSeconds))
                 Stop("idle", giveBack: true);
             if (DateTime.UtcNow - _probeAt >= TimeSpan.FromSeconds(15))
@@ -754,6 +1059,9 @@ public sealed class Supervisor : IDisposable
     DateTime _probeAt = DateTime.MinValue, _connectedAt = DateTime.MaxValue, _scanStartedAt = DateTime.MinValue;
     System.Net.IPAddress? _probeGateway;
     DateTime _rejoinAt = DateTime.MinValue;
+    /// <summary>Until when the station is paused for AirDrop ("event: wifi-yield"), plus a grace period.</summary>
+    DateTime _yieldUntil = DateTime.MinValue;
+    static readonly TimeSpan YieldGrace = TimeSpan.FromSeconds(30);
     int _probeFails;
     bool _gatewayAnswered, _rejoinAsked;
 
@@ -804,6 +1112,8 @@ public sealed class Supervisor : IDisposable
         }
         if (_connectedAt == DateTime.MaxValue) _connectedAt = DateTime.UtcNow;
         if (DateTime.UtcNow - _connectedAt < TimeSpan.FromSeconds(20)) return; /* DHCP first */
+        lock (_lock)
+            if (DateTime.UtcNow < _yieldUntil) return; /* paused for AirDrop, not judged */
         var adapter = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
             .FirstOrDefault(n => n.Name == "nekodrop" && n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up);
         var props = adapter?.GetIPProperties();
@@ -930,16 +1240,19 @@ public sealed class Supervisor : IDisposable
     }
 
     /// <summary>Refreshes the list; `ssid` makes it a directed scan (hidden networks).</summary>
-    public void WifiScan(string? ssid = null)
+    public void WifiScan(string? ssid = null, bool background = false)
     {
         if (State != RadioState.On) return;
+        var mtkBackground = background && _profile.Backend == RadioBackendKind.MtkRadio;
         lock (_lock)
         {
             _scanPending = [];
             _scanBusy = true;
             _scanStartedAt = DateTime.UtcNow;
+            _mtkBackgroundScanSsid = mtkBackground ? ssid : null;
         }
-        RadioCommand(string.IsNullOrEmpty(ssid) ? "scan" : "scan " + Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(ssid)));
+        var cmd = mtkBackground ? "scan-bg" : "scan";
+        RadioCommand(string.IsNullOrEmpty(ssid) ? cmd : cmd + " " + Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(ssid)));
         Publish();
     }
 
@@ -960,6 +1273,7 @@ public sealed class Supervisor : IDisposable
         // An iPhone hotspot comes back with a new BSSID: joining the address
         // from an old scan sent every authentication into the void until a later
         // scan happened to catch the new one (#27). Look by name again first.
+        var isHidden = hidden || _known.Find(ssid)?.Hidden == true;
         if (target is not null && stale && !_scanBusy && State == RadioState.On)
         {
             lock (_lock) _pendingConnect = (ssid, password, autoConnect);
@@ -968,7 +1282,13 @@ public sealed class Supervisor : IDisposable
         }
         if (target is null)
         {
-            if (!hidden && _scanBusy) return "still scanning; try again in a moment";
+            if (_scanBusy)
+            {
+                if (!isHidden) return "still scanning; try again in a moment";
+                // Queue directed scan after the active wildcard scan finishes (#50).
+                lock (_lock) _pendingConnect = (ssid, password, autoConnect);
+                return "";
+            }
             // Not in the list (hidden, or out of the last scan): look for it by name first.
             lock (_lock) _pendingConnect = (ssid, password, autoConnect);
             WifiScan(ssid);
@@ -1002,7 +1322,7 @@ public sealed class Supervisor : IDisposable
             // SAE works from the password itself; a stored 64-digit key cannot do WPA3.
             if (security == "wpa3-sae" && pass is null) return "WPA3 needs the Wi-Fi password itself, not a 64-digit key";
         }
-        _known.Remember(ssid, pass, psk, open, autoConnect);
+        _known.Remember(ssid, pass, psk, open, autoConnect, hidden: hidden ? true : null);
         var net = new Wlan.Network(ssid, (string?)target["bssid"] ?? "", (int?)target["channel"] ?? 0, security, pass, psk, open);
         lock (_lock)
         {
@@ -1042,6 +1362,7 @@ public sealed class Supervisor : IDisposable
     public void WifiAuto(string ssid, bool on)
     {
         _known.SetAutoConnect(ssid, on);
+        if (on) lock (_lock) _hiddenProbed.Remove(ssid);
         Publish();
     }
 
@@ -1074,6 +1395,10 @@ public sealed class Supervisor : IDisposable
             return;
         }
         if (_userOff || EffectiveMode() != NetMode.Concurrent || _wifi == "connected") return;
+        // Auto-join can restart the radio. Don't do that to an AirDrop transfer
+        // that started during the scan's home windows (#54/#56).
+        if (_profile.Backend == RadioBackendKind.MtkRadio &&
+            DateTime.UtcNow - _lastUse <= TimeSpan.FromSeconds(10)) return;
         if (DateTime.UtcNow - _wifiDownSince < TimeSpan.FromSeconds(20)) return;
         // Beside a wired connection Wi-Fi is joined only from the Wi-Fi window (issue #1).
         if (Wlan.WiredUp()) return;
@@ -1082,7 +1407,19 @@ public sealed class Supervisor : IDisposable
             best = _scan.Where(n => Joinable.Contains((string?)n["security"] ?? "") &&
                                     _known.Find((string?)n["ssid"] ?? "") is { HasKey: true, AutoConnect: true })
                         .OrderByDescending(n => (int?)n["dbm"] ?? -127).FirstOrDefault();
-        if (best is null) return;
+        if (best is null)
+        {
+            string? nextHidden = null;
+            lock (_lock)
+            {
+                nextHidden = _known.All()
+                    .FirstOrDefault(k => k is { HasKey: true, AutoConnect: true, Hidden: true } && !_hiddenProbed.Contains(k.Ssid))
+                    ?.Ssid;
+                if (nextHidden is not null) _hiddenProbed.Add(nextHidden);
+            }
+            if (nextHidden is not null) WifiScan(nextHidden, background: true);
+            return;
+        }
         var ssid = (string?)best["ssid"] ?? "";
         Say($"Wi-Fi: auto-connecting to \"{ssid}\"");
         WifiConnect(ssid, null, null, false);
@@ -1133,11 +1470,15 @@ public sealed class Supervisor : IDisposable
     /// <summary>The card runs nekodrop's kernel Wi-Fi driver (nekodrop-wlan.sys).</summary>
     static bool KernelDriver => Card.Find() is { } k && Card.ByKernelDriver(k);
 
-    void EnsureVendorDriver()
+    void EnsureVendorDriver(bool reconnect = false)
     {
         var card = Card.Find();
         // Ours (running or not), or left with no driver by a failed bind: the vendor's driver goes back on.
-        if (card is null || (!Card.BoundToProxy(card) && card.InfPath != "")) return;
+        if (card is null || (!Card.BoundToProxy(card) && card.InfPath != ""))
+        {
+            if (reconnect) ReconnectWindowsWifi();
+            return;
+        }
         var vendor = card.Profile.VendorName;
         if (_cfg.VendorInf == "" || !File.Exists(_cfg.VendorInf))
         {
@@ -1173,9 +1514,24 @@ public sealed class Supervisor : IDisposable
             Say($"giving the card back to {Path.GetFileName(fullInf)}");
             Card.Bind(card.HardwareId, fullInf);
             // Once the vendor driver's WLAN interface is up, put back the saved networks it lacks.
-            _ = Task.Run(() => WlanBackup.Restore(Say, TimeSpan.FromSeconds(60)));
+            // On a user-requested give-back, also join the default network instead of leaving
+            // Windows disconnected until the user clicks the Wi-Fi icon.
+            if (reconnect) ReconnectWindowsWifi();
+            else _ = Task.Run(() => WlanBackup.Restore(Say, TimeSpan.FromSeconds(60)));
         }
         catch (Exception e) { Say("giving the card back failed: " + e.Message); }
+    }
+
+    /// <summary>Gives the card back, then asks Windows to join its default saved Wi-Fi.</summary>
+    void ReconnectWindowsWifi()
+    {
+        var preferred = _net?.Ssid;
+        if (_userOff)
+        {
+            Say("Wi-Fi: not reconnecting after AirDrop: Wi-Fi was disconnected in nekodrop");
+            return;
+        }
+        _ = Task.Run(() => WlanBackup.RestoreAndConnect(Say, preferred));
     }
 
     Process Spawn(string exe, IEnumerable<string> args, Action<string> onLine)
@@ -1206,6 +1562,22 @@ public sealed class Supervisor : IDisposable
             {
                 if (p is { HasExited: false })
                 {
+                    // MT7921/MT7922 must finish MtkDevice::close() -> dma_disable(true) +
+                    // wfsys_reset() BEFORE the process exits and frees its AWE physical pages,
+                    // otherwise live WFDMA or stale firmware state can corrupt memory or wedge
+                    // the vendor driver on reboot (#54, #72).
+                    if (ReferenceEquals(p, _radio) && _profile.Backend == RadioBackendKind.MtkRadio)
+                    {
+                        try
+                        {
+                            p.StandardInput.WriteLine("quit");
+                            p.StandardInput.Flush();
+                            p.StandardInput.Close();
+                        }
+                        catch (Exception) { }
+                        if (p.WaitForExit(6000)) continue;
+                        Say("WARNING: mtkradio did not exit within 6 s after quit; forcing termination");
+                    }
                     p.Kill();
                     p.WaitForExit(5000);
                 }

@@ -164,19 +164,24 @@ public static class Shell
         catch (Exception) { /* no Start menu identity yet (a development run) */ }
     }
 
-    /// <summary>"iPhone 想发送 2 张照片" with 接受 / 拒绝, answered through nekodrop:answer.</summary>
-    public static void AskToast(string id, string sender, string what)
+    /// <summary>"iPhone 想发送 2 张照片" with optional FileIcon hero preview and 接受 / 总是接受 / 拒绝.</summary>
+    public static void AskToast(string id, string sender, string what, string? heroImagePath = null)
     {
         var accept = X($"nekodrop:answer?id={Uri.EscapeDataString(id)}&accept=1");
+        var always = X($"nekodrop:answer?id={Uri.EscapeDataString(id)}&accept=1&always=1");
         var decline = X($"nekodrop:answer?id={Uri.EscapeDataString(id)}&accept=0");
+        var heroXml = "";
+        if (!string.IsNullOrEmpty(heroImagePath) && File.Exists(heroImagePath) && MediaHelper.IsToastPreviewable(heroImagePath))
+            heroXml = $"\n                <image placement=\"hero\" src=\"{X(new Uri(heroImagePath).AbsoluteUri)}\"/>";
         Show($"""
             <toast scenario="reminder" launch="{X("nekodrop:open")}" activationType="protocol">
               <visual><binding template="ToastGeneric">
                 <text>{X(L.F("ask.title", sender))}</text>
-                <text>{X(what)}</text>
+                <text>{X(what)}</text>{heroXml}
               </binding></visual>
               <actions>
                 <action content="{X(L.T("accept"))}" arguments="{accept}" activationType="protocol"/>
+                <action content="{X(L.T("accept.always"))}" arguments="{always}" activationType="protocol"/>
                 <action content="{X(L.T("decline"))}" arguments="{decline}" activationType="protocol"/>
               </actions>
             </toast>
@@ -213,6 +218,76 @@ public static class Shell
             """);
         try { ToastNotificationManager.History.Remove("ask-" + id, "nekodrop", Aumid); }
         catch (Exception) { }
+    }
+
+    /// <summary>
+    /// Rich notification after receiving files or links: optional hero image preview,
+    /// one-click Copy to clipboard / Copy link, and Open link / Open folder.
+    /// Hero preview + Copy to clipboard button UX inspired by DropBridge.
+    /// </summary>
+    public static void ReceivedToast(string id, string title, string body, string folder,
+                                     string? recordId, string? heroImagePath = null, bool isLink = false,
+                                     string? batchId = null, string? subtitle = null)
+    {
+        var launch = isLink && recordId is not null
+            ? $"nekodrop:openurl?id={Uri.EscapeDataString(recordId)}"
+            : $"nekodrop:folder?path={Uri.EscapeDataString(folder)}";
+        var heroXml = "";
+        if (!string.IsNullOrEmpty(heroImagePath) && File.Exists(heroImagePath) && MediaHelper.IsToastPreviewable(heroImagePath))
+            heroXml = $"\n                <image placement=\"hero\" src=\"{X(new Uri(heroImagePath).AbsoluteUri)}\"/>";
+        var subXml = string.IsNullOrEmpty(subtitle) ? "" : $"\n                <text>{X(subtitle)}</text>";
+
+        var actionsXml = "";
+        if (recordId is not null)
+        {
+            var copyArg = batchId is not null
+                ? X($"nekodrop:copy?batch={Uri.EscapeDataString(batchId)}")
+                : X($"nekodrop:copy?id={Uri.EscapeDataString(recordId)}");
+            if (isLink)
+            {
+                var openUrlArg = X($"nekodrop:openurl?id={Uri.EscapeDataString(recordId)}");
+                actionsXml = $"""
+                  <actions>
+                    <action content="{X(L.T("toast.openLink"))}" arguments="{openUrlArg}" activationType="protocol"/>
+                    <action content="{X(L.T("toast.copyLink"))}" arguments="{copyArg}" activationType="protocol"/>
+                  </actions>
+                """;
+            }
+            else
+            {
+                var folderArg = X($"nekodrop:folder?path={Uri.EscapeDataString(folder)}");
+                actionsXml = $"""
+                  <actions>
+                    <action content="{X(L.T("toast.copy"))}" arguments="{copyArg}" activationType="protocol"/>
+                    <action content="{X(L.T("main.openFolder"))}" arguments="{folderArg}" activationType="protocol"/>
+                  </actions>
+                """;
+            }
+        }
+
+        Show($"""
+            <toast launch="{X(launch)}" activationType="protocol">
+              <visual><binding template="ToastGeneric">
+                <text>{X(title)}</text>
+                <text>{X(body)}</text>{subXml}{heroXml}
+              </binding></visual>
+              {actionsXml}
+            </toast>
+            """);
+        try { ToastNotificationManager.History.Remove("ask-" + id, "nekodrop", Aumid); }
+        catch (Exception) { }
+    }
+
+    public static void CopiedToast(string title, string body)
+    {
+        Show($"""
+            <toast launch="{X("nekodrop:open")}" activationType="protocol">
+              <visual><binding template="ToastGeneric">
+                <text>{X(title)}</text>
+                <text>{X(body)}</text>
+              </binding></visual>
+            </toast>
+            """, "copied");
     }
 
     [DllImport("user32.dll")]

@@ -30,9 +30,8 @@ public partial class MainWindow : Window
         // or the tray menu (windows of nekodrop) keeps it out.
         Application.Current.Deactivated += OnAppDeactivated;
         DataContext = A.Model;
-        ReceivedList.ItemsSource = A.Model.ReceivedFiles;
         A.Model.Files.CollectionChanged += OnFiles;
-        A.Model.ReceivedFiles.CollectionChanged += OnReceived;
+        A.Model.History.CollectionChanged += OnHistory;
         A.Model.PropertyChanged += OnModel;
         Drop += OnDrop;
         DragEnter += (_, _) => _dragAt = DateTime.UtcNow;
@@ -40,14 +39,14 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             A.Model.Files.CollectionChanged -= OnFiles;
-            A.Model.ReceivedFiles.CollectionChanged -= OnReceived;
+            A.Model.History.CollectionChanged -= OnHistory;
             A.Model.PropertyChanged -= OnModel;
             Application.Current.Deactivated -= OnAppDeactivated;
             A.WindowClosed();
         };
         FolderChanged();
         OnFiles(null, null);
-        OnReceived(null, null);
+        OnHistory(null, null);
         ShowState();
     }
 
@@ -86,12 +85,43 @@ public partial class MainWindow : Window
     void StatusPill_Checked(object sender, RoutedEventArgs e)
     {
         AllowToggle.IsChecked = A.Model.Allow;
+        UpdateAutoAcceptUi();
+        var rules = A.RelayRules;
+        MtaRelayRow.Visibility = rules.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        MtaRelayToggle.IsChecked = A.Settings.RelayOn;
+        if (rules.Count > 0)
+        {
+            var working = Relay.Working(rules, A.Settings).Count;
+            RelayPairText.Text = rules.Count == 1 && working == 1 ? $"{rules[0].From.Name} → {rules[0].To.Name}"
+                               : working == rules.Count ? L.F("relay.rulesCount", rules.Count)
+                               : L.F("relay.rulesSome", working, rules.Count);
+        }
         ModeList.Children.Clear();
         foreach (var (key, text) in new[] { ("concurrent", L.T("mode.concurrent.short")), ("ondemand", L.T("mode.ondemand.short")), ("off", L.T("mode.off.short")) })
             ModeList.Children.Add(ModeChoice(key, text, A.Model.Mode == key));
         ChannelTip.Text = A.Model.Air == "ready" ? L.F("status.on", A.Model.Channel) : Status(A.Model.Air).Label;
         StatusPopup.IsOpen = true;
     }
+
+    void UpdateAutoAcceptUi()
+    {
+        var m = A.Settings.AutoAcceptMode;
+        AutoAcceptToggle.IsChecked = m != "off";
+        AutoAcceptSub.Text = m switch
+        {
+            "everyone" => L.T("set.autoAccept.everyone"),
+            "contacts" => L.T("set.autoAccept.contacts"),
+            _ => L.T("set.autoAccept.off"),
+        };
+    }
+
+    void AutoAccept_Click(object sender, RoutedEventArgs e)
+    {
+        A.SetAutoAccept(AutoAcceptToggle.IsChecked == true ? "everyone" : "off");
+        UpdateAutoAcceptUi();
+    }
+
+    void MtaRelay_Click(object sender, RoutedEventArgs e) => A.SetRelay(MtaRelayToggle.IsChecked == true);
 
     Button ModeChoice(string key, string text, bool chosen) =>
         Choice(text, chosen, () => { A.Service.SetMode(key); StatusPopup.IsOpen = false; });
@@ -174,12 +204,18 @@ public partial class MainWindow : Window
         FilesOutline.StrokeDashArray = n == 0 ? new DoubleCollection { 4, 3 } : null;
     }
 
-    void OnReceived(object? s, NotifyCollectionChangedEventArgs? e)
+    void OnHistory(object? s, NotifyCollectionChangedEventArgs? e)
     {
-        NothingReceived.Visibility = A.Model.ReceivedFiles.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        // The latest three, as in the design.
-        ReceivedList.ItemsSource = A.Model.ReceivedFiles.Take(3).ToList();
+        if (ReceivedList is null) return;
+        var sent = RecentSentTab?.IsChecked == true;
+        var shown = A.Model.History.Where(r => sent ? r.IsSent : r.IsReceived).Take(3).ToList();
+        NothingReceived.Text = L.T(sent ? "main.sentNone" : "main.receivedNone");
+        NothingReceived.Visibility = shown.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ReceivedList.ItemsSource = shown;
     }
+
+    void RecentTab_Checked(object sender, RoutedEventArgs e) => OnHistory(null, null);
+    void History_Click(object sender, RoutedEventArgs e) => A.ShowHistory();
 
     void OnDrop(object sender, DragEventArgs e)
     {
@@ -190,7 +226,7 @@ public partial class MainWindow : Window
     void Add_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new Microsoft.Win32.OpenFileDialog { Multiselect = true, Title = L.T("pick.files") };
-        if (Modal(() => dlg.ShowDialog(this)) == true)
+        if (Modal(() => Native.ShowDialog(this, dlg, dlg.Title)) == true)
             foreach (var f in dlg.FileNames) if (!A.Model.Files.Contains(f)) A.Model.Files.Add(f);
     }
 
@@ -287,14 +323,29 @@ public partial class MainWindow : Window
     /// </summary>
     public void DockRight()
     {
-        new System.Windows.Interop.WindowInteropHelper(this).EnsureHandle();
-        var a = Native.WorkArea(this);
-        const double gap = 12, tall = 700;
-        Height = Math.Min(tall, a.Height - 2 * gap);
-        Left = a.Right - Width - gap;
-        Top = a.Bottom - Height - gap;
+        // Before the first Show there is no PresentationSource yet, so
+        // TransformFromDevice is still Identity and WorkArea would be read at
+        // 96 dpi. On a 125 % screen that puts the panel one screen to the right
+        // until it is hidden and shown again. Wait for the HWND to be connected
+        // to its composition target, then place it with the real DPI.
+        if (PresentationSource.FromVisual(this) is null)
+        {
+            if (!_dockPending)
+            {
+                _dockPending = true;
+                SourceInitialized += (_, _) =>
+                {
+                    _dockPending = false;
+                    DockRight();
+                };
+            }
+            return;
+        }
+        Native.DockBottomRight(this, Width, 700, 12);
         ShownAt = DateTime.UtcNow;
     }
+
+    bool _dockPending;
 
     /// <summary>A file or folder dialog takes the focus without the panel going away.</summary>
     T Modal<T>(Func<T> show)
@@ -322,7 +373,7 @@ public partial class MainWindow : Window
     void ChangeFolder_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new Microsoft.Win32.OpenFolderDialog { Title = L.T("pick.folder"), InitialDirectory = A.Settings.SaveFolder };
-        if (Modal(() => dlg.ShowDialog(this)) != true) return;
+        if (Modal(() => Native.ShowDialog(this, dlg, dlg.Title)) != true) return;
         A.Settings.SaveFolder = dlg.FolderName;
         A.Settings.Save();
         A.Engine.Apply(A.Settings);
@@ -337,8 +388,21 @@ public partial class MainWindow : Window
 
     void Open_Click(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.Tag is string path && File.Exists(path))
-            Process.Start("explorer.exe", $"/select,\"{path}\"");
+        if ((sender as FrameworkElement)?.Tag is TransferRecord record)
+            MediaHelper.OpenRecord(record);
+    }
+
+    async void Copy_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.Tag is not TransferRecord record) return;
+        if (MediaHelper.CopyToClipboard(record.Paths, record.Url, out _, out _) &&
+            sender is Button btn && btn.Content is TextBlock tb)
+        {
+            var prev = tb.Text;
+            tb.Text = "\uE73E";
+            await Task.Delay(1200);
+            tb.Text = prev;
+        }
     }
 }
 

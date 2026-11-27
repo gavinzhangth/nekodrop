@@ -34,6 +34,9 @@
  * contract: shared with KernelDevice and future backends, which need none of
  * the headers above. */
 #include "radio_backend.h"
+/* Host-side Block Ack receive reordering (rx_reorder.h; RxFrame comes from
+ * radio_backend.h above). */
+#include "rx_reorder.h"
 
 class IwxDevice {
 public:
@@ -46,7 +49,8 @@ public:
   /* Everything radio_main may call on this backend (radio_backend.h). */
   static constexpr RadioCapabilities kCapabilities = radio::iwx_capabilities();
 
-  explicit IwxDevice(Logger log) : _log(std::move(log)) {}
+  explicit IwxDevice(Logger log)
+      : _log(std::move(log)), _reorder([this](const RxFrame &f) { emit_rx(f); }) {}
   ~IwxDevice();
 
   /* Opens the card, boots its firmware and runs the init sequence. */
@@ -57,17 +61,35 @@ public:
   bool start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t address[6]);
   bool set_channel(uint8_t channel, unsigned width_mhz);
   bool set_address(const uint8_t address[6]);
+  bool uses_mld_listener() const { return use_mld(); }
   /* A Block Ack receive session with `peer` (ForbiddenItlwm's awdlBaHandle):
    * a firmware station for the peer, bound to the listener, and an immediate
    * BA agreement on `tid`. The firmware then answers aggregates by itself. */
   bool add_rx_ba(const uint8_t peer[6], unsigned tid, uint16_t ssn, uint16_t window, uint8_t token);
-  bool remove_rx_ba(unsigned tid);
+  /* `peer` null: the TID's sessions with every peer. */
+  bool remove_rx_ba(unsigned tid, const uint8_t *peer = nullptr);
+  /* On Bz the listener is never promiscuous (the firmware then stops matching
+   * ACKs to its own unicast), so set_promiscuous is a no-op there. */
+  bool bz_card() const { return _card.bz; }
+  /* AX203: Bz MAC with the HR radio (not BE200's FM). The PR #95 transfer
+   * fixes (station pause, declined ADDBA, station power save) are measured
+   * on it only. */
+  bool ax203_card() const { return _card.bz && _card.firmware.find("-hr-") != std::string::npos; }
+  /* Bz with --mac-type sta: keeps a session protection running so the
+   * unassociated BSS_STA listener link has the radio. Call often; no-op
+   * otherwise. */
+  bool keep_on_channel();
+  /* Host-side Block Ack reordering counters (rx_reorder.h). */
+  const RxReorder::Stats &reorder_stats() const { return _reorder.stats(); }
   /* Experimental A-MPDU sending to one AWDL peer (ForbiddenItlwm's
    * -itlawdlcoexbatx): the peer's firmware station (the one receive Block Ack
    * uses), an aggregation queue on TID 0 and firmware rate control for it. */
   bool agg_available() const { return _aggq.count != 0; }
   bool agg_ready() const { return _agg_queue_enabled; }
   bool agg_setup(const uint8_t peer[6], bool vht80, bool mimo);
+  /* Falls back from experimental HE80 TX TLC to VHT80 if the peer/firmware gives no Block Acks. */
+  bool agg_using_he80() const { return _agg_he80_active; }
+  void agg_fallback_vht() { _he80_fallback = true; _agg_he80_active = false; }
   /* Lets the firmware aggregate TID 0 (after the peer's ADDBA answer), or stops it. */
   bool agg_enable(bool on);
   /* Holds the peer's frames in the firmware while it is away from our channel. */
@@ -130,6 +152,8 @@ public:
     _sta.mimo = p.mimo;
     _sta.width = p.width;
     _sta.beacon_int = p.beacon_int;
+    _sta.he = p.he && sta_he_capable();
+    _sta.ap_he = p.ap_he;
   }
   bool sta_set_key(bool group, unsigned key_index, const uint8_t key[16]);
   /* 802.11w: management frame protection for the AP station, and the AP's
@@ -142,17 +166,38 @@ public:
   bool sta_tlc() const { return _sta_tlc; }
   unsigned sta_tx_acked() const { return _sta_tx_acked; }
   unsigned sta_tx_failed() const { return _sta_tx_failed; }
-  /* Frames queued to the station's ring; tx_stats().submitted counts the
-   * AWDL data ring only, the ring its done/failed counts come from. */
   unsigned sta_tx_submitted() const { return _sta_tx_submitted; }
+  uint32_t sta_tx_last_rate() const { return _sta_tx_last_rate; }
+  uint32_t sta_tx_ba_notifs() const { return _sta_agg_notifs; }
   /* `encrypt`: the station's keys are installed and the frame carries the
    * protected bit; the firmware adds the CCMP header and MIC. */
   int sta_transmit(const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt);
   bool sta_add_rx_ba(unsigned tid, uint16_t ssn, uint16_t window);
   bool sta_remove_rx_ba(unsigned tid);
+  /* Station TX A-MPDU / Block Ack on TID 0 (QoS Data, gated by DataPlaneAccel). */
+  bool sta_tx_agg_setup();
+  bool sta_tx_agg_enable(bool on);
+  bool sta_tx_agg_flush();
+  bool sta_tx_agg_ready() const { return _sta_agg_queue_enabled && _sta_agg_active; }
+  uint16_t sta_tx_agg_seq() const { return _sta_agg_seq; }
+  unsigned sta_tx_agg_queued() const { return _sta_aggq.queued; }
+  unsigned sta_tx_agg_cap() const {
+    return _sta_aggq.count > 16u ? ((_sta_aggq.count - 16u) < 128u ? (_sta_aggq.count - 16u) : 128u) : 0u;
+  }
+  int sta_transmit_agg(const uint8_t *frame, size_t len, bool encrypt, bool kick = true);
+  void sta_kick_tx_agg();
   void sta_leave();
+  /* The station link off the air while AWDL carries a transfer (MLD
+   * firmware): the firmware stops visiting the AP's channel and frames to
+   * the AP are dropped until sta_pause(false). False where unsupported. */
+  bool sta_pause(bool pause);
+  bool sta_paused() const { return _sta_paused; }
+  unsigned sta_pause_dropped() const { return _sta_pause_dropped; }
   bool sta_active() const { return _sta_mac_added; }
   const StaParams &sta_params() const { return _sta; }
+  /* Experimental Wi-Fi 6 station: an HE radio (not a Wireless-AC "jf" one)
+   * and firmware that takes the HE station context. */
+  bool sta_he_capable() const;
   using TxStatusHandler = RadioTxStatusHandler;
   void set_tx_status_handler(TxStatusHandler handler) { _on_tx = std::move(handler); }
   /* Firmware scan (iwx_scan.cpp): the firmware visits `channels` between the
@@ -207,8 +252,12 @@ private:
   uint32_t read_umac_prph(uint32_t addr) { return read_prph(addr + (gen3() ? 0x300000u : 0u)); }
   void write_umac_prph(uint32_t addr, uint32_t v) { write_prph(addr + (gen3() ? 0x300000u : 0u), v); }
   bool gen3() const { return _card.ax210; }
+  bool bz() const { return _card.bz; }
+  bool use_mld() const { return _use_mld; }
   void set_bits_prph(uint32_t addr, uint32_t bits);
   void clear_bits_prph(uint32_t addr, uint32_t bits);
+  void sw_reset();
+  void ring_rx_doorbell(unsigned idx);
 
   /* Bring-up */
   bool identify(std::string &error);
@@ -244,12 +293,44 @@ private:
   int binding_cmd(uint32_t action);
   int add_monitor_sta();
   int enable_monitor_queue();
+  int monitor_smart_fifo(uint32_t state);
+  /* MLD API (Bz / BE200) */
+  int mld_mac_cmd(uint32_t action, const uint8_t *address = nullptr);
+  int mld_link_add();
+  int mld_link_modify(bool active, uint32_t modify_mask, const uint8_t *address = nullptr);
+  int mld_add_monitor_sta();
+  int mld_sta_mac_cmd(uint32_t action, bool assoc);
+  int mld_sta_link_add();
+  int mld_sta_link_modify(bool active, uint32_t modify_mask);
+  int mld_sta_link_remove();
+  int mld_sta_cfg_ap(bool assoc);
+  int sta_he_context(); /* STA_HE_CTXT_CMD (pre-Bz firmware), experimental Wi-Fi 6 */
+  int mld_sec_key_remove(uint32_t key_id, uint32_t key_flags);
+  int disable_queue(uint8_t sta_id, uint8_t tid);
+  /* Bz receive Block Ack: one firmware station per AWDL peer (stations
+   * IWX_BZ_PEER_STA_ID..), and the firmware's BAID allocation/release. */
+  int bz_peer_station(const uint8_t peer[6]);
+  void bz_peer_drop(unsigned slot);
+  void bz_recount_ba_tids();
+  int bz_baid_add(unsigned sta_id, unsigned tid, uint16_t ssn, uint16_t window, uint32_t &baid);
+  int bz_baid_remove(uint32_t baid, unsigned tid, unsigned sta_id);
+  int bz_session_protect(unsigned link_id, unsigned mac_id, uint32_t duration_tu);
+  std::string bz_boot_regs(); /* FSEQ/IML/ROM status; caller holds nic_lock */
+  /* 0: healthy, 1: firmware/DMA error, 2: the device dropped off the bus.
+   * `what` describes the registers when not healthy. On Bz the old SW_ERR
+   * position (CSR_INT bit 25) rises by itself and is only noted and cleared. */
+  int fw_error_state(std::string &what);
+  bool _bz_bit25_logged = false;
 
   /* Receive */
   void post_rx_buf(unsigned index); /* iwx_update_rx_desc */
   void handle_rb(unsigned index);
   void handle_packet(const uint8_t *pkt, size_t len);
   void handle_mpdu(const uint8_t *payload, size_t len, bool rada);
+  /* A received MPDU into Block Ack reordering, then up (emit_rx). */
+  void rx_in(const RxFrame &f, uint32_t reorder_data, bool amsdu, bool last_subframe);
+  void emit_rx(const RxFrame &f);
+  void sta_reorder_close_all();
   void handle_tx_resp(const uint8_t *payload, size_t len, unsigned slot);
   int transmit_on(TxRing &ring, const uint8_t *frame, size_t len, const TxRate &rate, bool encrypt,
                   bool kick = true);
@@ -273,16 +354,21 @@ private:
   struct DeferredRx {
     std::vector<uint8_t> frame;
     RxFrame meta;
+    bool raw = false; /* straight from the card: reordering still to do */
+    uint32_t reorder_data = 0;
+    bool amsdu = false, last_subframe = false;
   };
   std::deque<DeferredRx> _deferred_rx;
   unsigned _cmd_depth = 0;
   void deliver_deferred();
+  RxReorder _reorder;
   Options _opt;
   RegProxy _proxy;
   DmaPool _dma;
   Firmware _fw;
 
   uint32_t _hw_rev = 0, _hw_rev_raw = 0, _hw_rf_id = 0;
+  uint32_t _hw_rev_step = 0; /* Bz: MAC step from CNVI_AUX_MISC_CHIP (start_hw) */
   CardInfo _card;
   bool _integrated = true;
   std::string _fw_name;
@@ -294,6 +380,7 @@ private:
   std::array<uint32_t, 3> _sku_id{};
   bool _pnvm_done = false;
   bool _pnvm_ok = false;
+  bool _use_mld = false;
   /* TFD write pointers run modulo 256 (22000) or 65536 (AX210); the slot is
    * the pointer modulo the ring size. */
   unsigned wrap() const { return gen3() ? 65536u : 256u; }
@@ -302,12 +389,19 @@ private:
 
   DmaBuf _ctxt_info, _rx_free, _rx_used, _rx_stat;
   std::vector<DmaBuf> _rx_bufs;
+  size_t _rx_buf_bytes = 4096;
   std::vector<DmaBuf> _fw_sections; /* kept until the card is reset */
   unsigned _rx_cur = 0;
   std::vector<unsigned> _rx_inflight; /* buffers being handled, oldest first (re-entrant poll) */
-  TxRing _cmdq, _dataq, _staq, _aggq;
+  TxRing _cmdq, _dataq, _staq, _sta_aggq, _aggq;
+  bool _sta_agg_queue_enabled = false;
+  bool _sta_agg_active = false;
+  uint16_t _sta_agg_seq = 0;
+  uint32_t _sta_agg_notifs = 0;
   bool _agg_queue_enabled = false;
   bool _agg_active = false;
+  bool _agg_he80_active = false;
+  bool _he80_fallback = false;
   uint16_t _agg_seq = 0;
   uint32_t _ba_epoch = 0;
   AggStats _agg_stats;
@@ -319,8 +413,12 @@ private:
   /* Notifications the bring-up waits for */
   bool _alive_seen = false, _alive_ok = false, _init_complete = false;
   int _trace_packets = 0; /* packets still to log during the init handshake */
+  /* #39/#43 diagnostics: notification IDs nothing handled (each logged once,
+   * at most 32), and Block Ack notifications naming no queue of ours. */
+  std::vector<uint32_t> _unhandled_notifs;
+  unsigned _ba_foreign_logged = 0;
   static constexpr uint32_t kPrphScratchImrDebugEn = 1u << 1; /* IWX_PRPH_SCRATCH_IMR_DEBUG_EN */
-  uint32_t _lmac_error_table = 0, _umac_error_table = 0;
+  uint32_t _lmac_error_table = 0, _lmac2_error_table = 0, _umac_error_table = 0;
 
   /* NVM */
   uint8_t _nvm_tx_ant = 0, _nvm_rx_ant = 0;
@@ -329,21 +427,48 @@ private:
 
   /* Monitor state */
   bool _phy_added = false, _mac_added = false, _binding_added = false,
-       _sta_added = false, _queue_enabled = false;
+       _link_added = false, _link_active = false, _sta_added = false, _queue_enabled = false;
   uint8_t _channel = 0;
   unsigned _width = 20;
   std::array<uint8_t, 6> _address{};
   TxStats _tx_stats;
   StaParams _sta{};
   bool _sta_phy_added = false, _sta_mac_added = false, _sta_binding_added = false,
+       _sta_link_added = false, _sta_link_active = false,
        _sta_sta_added = false, _sta_queue_enabled = false, _sta_shared_binding = false,
-       _sta_assoc = false, _sta_tlc = false, _sta_session_prot = false;
+       _sta_assoc = false, _sta_tlc = false, _sta_session_prot = false, _sta_mfp = false,
+       _sta_paused = false;
+  unsigned _sta_pause_dropped = 0;
   uint16_t _sta_aid = 0;
-  uint8_t _sta_dtim = 1, _sta_ba_tids = 0;
+  uint8_t _sta_dtim = 1, _sta_ba_tids = 0, _sta_gtk_mask = 0, _sta_igtk_id = 0;
+  uint32_t _sta_ptk_flags = 0;
+  uint8_t _sta_baid[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
   unsigned _sta_tx_acked = 0, _sta_tx_failed = 0, _sta_tx_fail_logged = 0, _sta_tx_submitted = 0;
+  uint32_t _sta_tx_last_rate = 0;
   bool _promisc = true;
   bool _ba_station = false;
   uint8_t _ba_peer[6] = {}, _ba_tids = 0, _ba_token[8] = {};
+  /* Bz: one firmware station per AWDL Block Ack peer (IWX_BZ_PEER_STA_ID..),
+   * so peers taking turns keep their sessions; the least recently used goes
+   * when another arrives. */
+  struct BzPeer {
+    bool used = false;
+    uint8_t addr[6] = {};
+    uint8_t valid = 0; /* TIDs with a BAID */
+    uint8_t token[8] = {};
+    uint32_t baid[8] = {};
+    uint64_t last_us = 0;
+  };
+  static constexpr unsigned kBzPeers = 4;
+  BzPeer _bz_peers[kBzPeers];
+  unsigned _ba_logged = 0, _ba_rm_logged = 0;
+  /* The listener link's session protection on Bz. */
+  bool _session_on = false;
+  uint64_t _session_sent_us = 0;
+  unsigned _session_logged = 0;
+  /* The station link beside the listener (--mac-type sta): its protection. */
+  bool _sta_session_on = false;
+  uint64_t _sta_join_us = 0, _sta_session_sent_us = 0;
   uint32_t _chan_flags[256] = {};
   bool _notice_pending = false;
   uint16_t _notice_mcc = 0, _answered_mcc = 0;

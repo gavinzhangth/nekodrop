@@ -18,6 +18,12 @@ public enum NetMode
 }
 
 /// <summary>Machine-wide settings, in %ProgramData%\nekodrop\service.json.</summary>
+public sealed class UnsupportedNetwork
+{
+    public string Reason { get; set; } = "";
+    public DateTime SeenUtc { get; set; }
+}
+
 public sealed class ServiceConfig
 {
     [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -42,6 +48,42 @@ public sealed class ServiceConfig
     /// </summary>
     public bool CoexPlan { get; set; }
     /// <summary>
+    /// Experimental high-throughput mode (awdld -H -M 1500, inspired by YiHoooong/owly #65):
+    /// advertises Wi-Fi 6 HE80 in AWDL Data Path State TLV 12 on 5 GHz 80 MHz and raises
+    /// awdl0 MTU from 1450 to 1500. Off by default.
+    /// </summary>
+    public bool HighThroughput { get; set; }
+    /// <summary>
+    /// Experimental station data-plane acceleration. It turns on both Intel
+    /// RX Block Ack reordering (sta.conf ba=1) and the two TAP writer threads
+    /// (sta.conf tap_writers=2). Off by default: it can raise multi-connection
+    /// throughput to 150–200 Mbps, but adds TAP queueing jitter and CPU use.
+    /// </summary>
+    public bool DataPlaneAccel { get; set; }
+    /// <summary>
+    /// Experimental Wi-Fi 6 for nekodrop's own Wi-Fi connection (sta.conf he=1):
+    /// the Intel station asks a Wi-Fi 6 access point for 802.11ax (HE) and joins
+    /// any other access point as before. Off by default.
+    /// </summary>
+    public bool StationWifi6 { get; set; }
+    /// <summary>
+    /// Networks nekodrop's station found it cannot join (#97), by SSID: the
+    /// radio's reason ("tkip-group", "no-ccmp", "wep-or-wpa") and when. While
+    /// Windows is on one of them, Concurrent mode runs on demand instead of
+    /// taking the card; entries expire after a week, and choosing a mode
+    /// clears them, so a router changed to WPA2-AES is tried again.
+    /// </summary>
+    public Dictionary<string, UnsupportedNetwork> UnsupportedNetworks { get; set; } = new();
+    /// <summary>
+    /// Concurrent mode shows the router the MAC address Windows' Wi-Fi adapter
+    /// was using (WindowsMac, remembered before the card is taken) instead of
+    /// the TAP adapter's own (#96). On by default.
+    /// </summary>
+    public bool KeepWindowsMac { get; set; } = true;
+    public string WindowsMac { get; set; } = "";
+    /// <summary>nekodrop set the TAP adapter's address, so it may reset it (a manual one is left alone).</summary>
+    public bool TapMacApplied { get; set; }
+    /// <summary>
     /// The user's manual choice when the card is not recognized by its ID
     /// (Settings, "Wi-Fi card"): its PCI hardware ID ("PCI\VEN_xxxx&amp;DEV_yyyy")
     /// and a CardCatalog.ManualModels key; both "" for automatic.
@@ -50,6 +92,11 @@ public sealed class ServiceConfig
     public string ManualModel { get; set; } = "";
     /// <summary>Seconds without AirDrop use before on-demand mode gives the card back.</summary>
     public int IdleSeconds { get; set; } = 90;
+    /// <summary>
+    /// In on-demand mode, give the Wi-Fi card back to Windows a few seconds after a
+    /// transfer completes instead of waiting IdleSeconds (#96). Off by default.
+    /// </summary>
+    public bool QuickReleaseOnDemand { get; set; }
     /// <summary>Intel's own INF (oemNN.inf), remembered when the card is first taken.</summary>
     public string VendorInf { get; set; } = "";
 

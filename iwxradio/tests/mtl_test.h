@@ -20,7 +20,7 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
     if (length) std::memcpy(out.data() + pos + 8, body.data(), length);
   };
   std::string error;
-  static_assert(sizeof(iwx_rlc_config_cmd_v2) == 32 && offsetof(iwx_rlc_config_cmd_v2, rx_chain_info) == 4);
+  static_assert(sizeof(iwx_rlc_config_cmd) == 32 && offsetof(iwx_rlc_config_cmd, rlc) == 4);
   static_assert(offsetof(iwx_phy_context_cmd, lmac_id) == 16 && offsetof(iwx_phy_context_cmd, rxchain_info) == 20);
   // Prefix fields and lengths from the firmware ABI, with an IMR tail for v6.
   iwx_alive_resp_v5 record{};
@@ -95,6 +95,20 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
     }
   }
   if (!dir) return failures;
+  // Bz and Gl store their PNVM inside the ucode. Use the same parser as open().
+  for (const auto &card : {cards::select(0x7740, 0x460, 0x0010a000),
+                           cards::select(0x272b, 0x470, 0x00112000)}) {
+    if (!fw.load(std::string(legacy_dir) + "/" + card.firmware, error) || !fw.pnvm_len) {
+      check(false, card.firmware.c_str());
+      continue;
+    }
+    bytes.assign(fw.pnvm, fw.pnvm + fw.pnvm_len);
+    const bool hr = card.integrated;
+    check(fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE) == 7 &&
+          parse_pnvm(bytes, hr ? 0x46 : 0x47, hr ? 0x10a : 0x112, sections, error) &&
+          !sections.empty() && sections.front().chunks.size() == 2 &&
+          sections.front().size == (hr ? 1692u : 29956u), card.firmware.c_str());
+  }
   for (const auto api : {83, 89}) {
     const std::string path = std::string(dir) + "/iwlwifi-ma-b0-gf-a0-" + std::to_string(api) + ".ucode";
     if (!fw.load(path, error)) { check(false, error.c_str()); continue; }
@@ -103,7 +117,7 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
           fw.has_capa(kMldApi) && fw.has_capa(kFragmentedPnvm) && fw.has_capa(129) == (api == 89) &&
           fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE) == 6 &&
           fw.cmd_version(IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) == 4 &&
-          fw.cmd_version(IWX_DATA_PATH_GROUP, kRlcConfigCmd) == 2 &&
+          fw.cmd_version(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD) == 2 &&
           fw.cmd_version(IWX_MAC_CONF_GROUP, 8) == 2 &&
           fw.cmd_version(IWX_LONG_GROUP, IWX_MAC_CONTEXT_CMD) == IWX_FW_CMD_VER_UNKNOWN, path.c_str());
   }

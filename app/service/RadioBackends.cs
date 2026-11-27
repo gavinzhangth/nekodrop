@@ -14,7 +14,8 @@ namespace NekoDrop.Service;
 /// <param name="BtCoexBalanced">balanced Bluetooth coexistence (always true from the service since
 /// 0.1.37: AX200 and AX211 data, nobody worse; Intel only, not on the kernel path)</param>
 public sealed record RadioStart(AdapterProfile Profile, int Channel, bool Kernel, string Country, string? StaConf,
-                                bool Aggregate, bool FastUnlock, bool CoexPlan = false, bool BtCoexBalanced = false)
+                                bool Aggregate, bool FastUnlock, bool CoexPlan = false, bool BtCoexBalanced = false,
+                                bool HighThroughput = false)
 {
     /// <summary>20 MHz on 2.4 GHz, 80 MHz on 5 GHz.</summary>
     public int Width => Channel <= 14 ? 20 : 80;
@@ -44,6 +45,7 @@ public static class RadioBackends
         new IwxRadioBackend(),
         new DevourerRadioBackend(),
         new Mt76RadioBackend(),
+        new MtkRadioBackend(),
     }.ToDictionary(b => b.Kind);
 
     public static IRadioBackend Get(RadioBackendKind kind) =>
@@ -79,6 +81,7 @@ public sealed class IwxRadioBackend : IRadioBackend
         // Balanced Wi-Fi/Bluetooth arbitration in the firmware the user-mode radio boots;
         // nekodrop-wlan.sys keeps its own.
         if (s.BtCoexBalanced && !s.Kernel) args.AddRange(["--bt-coex", "1"]);
+        if (s.HighThroughput && !s.Kernel && caps.SupportsAggregate) args.Add("--he80");
         if (!s.Kernel && s.Profile.RadioFamily is { Length: > 0 } family) args.AddRange(["--family", family]);
         return args;
     }
@@ -113,6 +116,27 @@ public sealed class Mt76RadioBackend : IRadioBackend
         var args = new List<string> { s.Channel.ToString(), "--width", s.Width.ToString() };
         if (s.Country is { Length: 2 } c && c != "ZZ" && c != "00") args.AddRange(["--country", c]);
         if (s.StaConf is not null) args.AddRange(["--sta-config", s.StaConf]);
+        return args;
+    }
+}
+
+/// <summary>
+/// MediaTek MT7922 / MT7921: nekodrop-radio-mtk.exe (mtkradio/).
+/// Takes --country when known and, in Concurrent mode, --sta-config: its
+/// host-side station joins 5 GHz networks and time-shares the card's single
+/// channel with AWDL. None of the Intel-only options.
+/// </summary>
+public sealed class MtkRadioBackend : IRadioBackend
+{
+    public RadioBackendKind Kind => RadioBackendKind.MtkRadio;
+    public string ExeName => "nekodrop-radio-mtk.exe";
+
+    public IReadOnlyList<string> BuildArgs(RadioStart s)
+    {
+        var args = new List<string> { s.Channel.ToString(), "--width", s.Width.ToString() };
+        if (s.Country is { Length: 2 } c && c != "ZZ" && c != "00") args.AddRange(["--country", c]);
+        if (s.StaConf is not null) args.AddRange(["--sta-config", s.StaConf]);
+        if (s.HighThroughput) args.Add("--he80");
         return args;
     }
 }

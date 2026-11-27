@@ -7,6 +7,7 @@
  * around them is replaced by plain structs.
  */
 #pragma once
+#include "awdl_fcs.h"
 #include <vector>
 
 #include <cstddef>
@@ -112,40 +113,6 @@ inline bool is_awdl_action(const uint8_t *f, size_t len) {
          f[27] == 0xf2 && f[28] == 0x08;
 }
 
-/* ------------------------------------------------------------- FCS */
-
-/* IEEE 802.3 CRC-32, as the 802.11 FCS uses. */
-inline uint32_t crc32_ieee(const uint8_t *p, size_t n) {
-  struct Table {
-    uint32_t t[256];
-    Table() {
-      for (uint32_t i = 0; i < 256; i++) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-        t[i] = c;
-      }
-    }
-  };
-  static const Table table;
-  uint32_t c = 0xFFFFFFFFu;
-  for (size_t i = 0; i < n; i++) c = table.t[(c ^ p[i]) & 0xff] ^ (c >> 8);
-  return c ^ 0xFFFFFFFFu;
-}
-
-/* The length without the FCS when the last four bytes are this frame's valid
- * FCS, else `len`. The monitor context asks for IWX_MAC_FILTER_IN_CRC32
- * ("append the FCS"), and whether the firmware does so differs between
- * cards: OWL rejects an AWDL action frame with any bytes after its last
- * TLV, before it marks a MIF, so a peer whose frames keep their FCS never
- * turns valid ("not valid yet", AX211/AX411, #24/#25). A frame without an
- * FCS matches by chance with odds of 2^-32. */
-inline size_t strip_valid_fcs(const uint8_t *f, size_t len) {
-  if (len < 14) return len;
-  const uint8_t *t = f + len - 4;
-  const uint32_t fcs = uint32_t(t[0]) | uint32_t(t[1]) << 8 | uint32_t(t[2]) << 16 | uint32_t(t[3]) << 24;
-  return crc32_ieee(f, len - 4) == fcs ? len - 4 : len;
-}
-
 /* How an AWDL action frame's TLVs (after the 24-byte header and 16 fixed
  * bytes) fit the frame: the bytes left after the last whole TLV, whether
  * all of them are zero (padding awdld trims), and whether a version TLV
@@ -180,6 +147,7 @@ struct AddbaRequest {
   uint8_t peer[6], bssid[6];
   uint8_t token, tid;
   bool immediate;
+  bool amsdu;
   uint16_t window, ssn;
 };
 
@@ -196,7 +164,8 @@ inline bool parse_addba_request(const uint8_t *f, size_t length, const uint8_t *
   std::memcpy(out->bssid, f + 16, 6);
   out->token = f[26];
   out->tid = uint8_t(tid);
-  out->immediate = params & 2U;
+  out->amsdu = (params & 1U) != 0;
+  out->immediate = (params & 2U) != 0;
   const uint16_t asked = params >> 6;
   out->window = !asked || asked > kBaWindowMax ? kBaWindowMax : asked;
   out->ssn = seqctl >> 4;
@@ -243,7 +212,7 @@ inline size_t build_delba(uint8_t *out, const uint8_t *peer, const uint8_t *own,
  * DELBA (sent when its side times the session out) never arrives, and the
  * next send's frames went out as A-MPDUs the peer no longer accepted:
  * connection refused, then the peer gone until the radio restarted (#4). */
-constexpr uint64_t kBaTxIdleEndUS = 1500000;
+constexpr uint64_t kBaTxIdleEndUS = 2500000;
 inline bool ba_tx_session_idle(bool bulk, size_t waiting, unsigned queued, uint64_t last_agg_us, uint64_t agreed_us,
                                uint64_t now_us) {
   if (bulk || waiting || queued) return false;
@@ -251,7 +220,11 @@ inline bool ba_tx_session_idle(bool bulk, size_t waiting, unsigned queued, uint6
   return since && now_us - since >= kBaTxIdleEndUS;
 }
 
-inline size_t build_addba_response(uint8_t *out, const AddbaRequest &r, const uint8_t *own, uint16_t seq) {
+/* Status 37 (REQUEST_DECLINED): the peer sends unaggregated and does not
+ * keep asking, unlike a request left unanswered. */
+constexpr uint16_t kAddbaDeclined = 37;
+inline size_t build_addba_response(uint8_t *out, const AddbaRequest &r, const uint8_t *own, uint16_t seq,
+                                   bool allow_amsdu = false, uint16_t status = 0) {
   std::memset(out, 0, kAddbaResponseLength);
   out[0] = 0xd0;
   std::memcpy(out + 4, r.peer, 6);
@@ -263,8 +236,10 @@ inline size_t build_addba_response(uint8_t *out, const AddbaRequest &r, const ui
   out[24] = 3;
   out[25] = 1;
   out[26] = r.token;
-  /* 27-28: status 0, success. */
-  const uint16_t params = uint16_t(2U | unsigned(r.tid) << 2 | unsigned(r.window) << 6);
+  out[27] = uint8_t(status);
+  out[28] = uint8_t(status >> 8);
+  const uint16_t amsdu_bit = (allow_amsdu && r.amsdu) ? 1U : 0U;
+  const uint16_t params = uint16_t(amsdu_bit | 2U | unsigned(r.tid) << 2 | unsigned(r.window) << 6);
   out[29] = uint8_t(params);
   out[30] = uint8_t(params >> 8);
   /* 31-32: timeout 0. */
@@ -309,26 +284,60 @@ struct BaFilter {
 
 /* ------------------------------------------------------- send policy */
 
-/* A failed frame to one station is sent again for 400 ms (the peer may be on
- * another channel for a few slots), with a growing gap. */
-constexpr uint64_t kResendWindowUS = 400000;
-constexpr unsigned kResendMaxAttempts = 100;
+/* A failed frame to one station is sent again for 600 ms (>2 full 16-slot
+ * AWDL cycles, so a 2/16-slot peer that skips one AW still gets TCP SYN /
+ * mDNS QU replies, #30), with a growing gap. */
+constexpr uint64_t kResendWindowUS = 600000;
+constexpr unsigned kResendMaxAttempts = 120;
+constexpr uint64_t kTxStatusTimeoutUS = 1000000;
 constexpr uint64_t resend_backoff_us(unsigned attempts) {
   return attempts <= 1U ? 0U : attempts == 2U ? 2000U : 5000U;
 }
 
+/* A completion can arrive out of order. An already finished entry may still
+ * sit behind an older frame until the queue front advances. */
+struct UnicastRetry {
+  int slot = -1;
+  bool acked = false, abandon = false;
+  uint64_t first_us = 0, sent_us = 0, next_us = 0;
+  unsigned attempts = 0;
+
+  constexpr bool finished() const { return acked || abandon; }
+  constexpr bool ready(uint64_t now) const {
+    return !finished() && slot < 0 && now >= next_us;
+  }
+  constexpr bool expired(uint64_t now) const {
+    return attempts && (now - first_us >= kResendWindowUS || attempts >= kResendMaxAttempts);
+  }
+  constexpr bool status_missing(uint64_t now) const {
+    return slot >= 0 && now - sent_us >= kTxStatusTimeoutUS;
+  }
+};
+
 /* Unicast data rate ladder: legacy 24, HT MCS 4, 5, 7 (20 MHz, 1 stream),
  * then VHT 80 MHz 2 streams MCS 4, 7 and 8 (with LDPC + SGI) while on 80 MHz.
- * Down after a window of 32 with over 20% failures, up after one with under 5%. */
+ * Down after a window of 16 with over 20% failures (or immediately after 4
+ * consecutive failures / an abandoned frame, #91), up after one with under 5%. */
 constexpr uint8_t kRateMcs[7] = {0, 4, 5, 7, 4, 7, 8};
 struct RateLadder {
   unsigned step = 0;
-  uint32_t ok = 0, failed = 0, ups = 0, downs = 0;
+  uint32_t ok = 0, failed = 0, consec_fail = 0, ups = 0, downs = 0;
   void note(bool acked, bool wide80) {
-    ++(acked ? ok : failed);
-    const uint32_t window = ok + failed;
-    if (window < 32) return;
     const unsigned top = wide80 ? 7u : 4u;
+    if (acked) {
+      ++ok;
+      consec_fail = 0;
+    } else {
+      ++failed;
+      if (++consec_fail >= 4 && step > 0) {
+        --step;
+        ++downs;
+        ok = failed = consec_fail = 0;
+        return;
+      }
+    }
+    const uint32_t window = ok + failed;
+    if (window < 16) return;
     if (failed * 5 > window && step > 0) {
       --step;
       ++downs;
@@ -337,9 +346,40 @@ struct RateLadder {
       ++ups;
     }
     if (step >= top) step = top - 1;
-    ok = failed = 0;
+    ok = failed = consec_fail = 0;
+  }
+  /* A unicast data frame timed out across all retries: drop quickly so a
+   * stalled link (e.g. TCP ACKs failing at VHT80 MCS 8, #91) recovers
+   * immediately instead of waiting for 16 first-attempt frames. */
+  void note_give_up() {
+    if (step > 0) {
+      step = step > 2 ? step - 2 : 0u;
+      ++downs;
+    }
+    ok = failed = consec_fail = 0;
   }
 };
+
+/* On 80 MHz with strong close-range RSSI from the peer's AWDL sync frames,
+ * seed the rate ladder directly into VHT80 2SS (step 4 = MCS 4 at >= -54 dBm,
+ * step 5 = MCS 7 at >= -46 dBm) so the very first transfer starts fast;
+ * weak signal or 20/40 MHz keeps the conservative base_step. */
+inline unsigned rssi_initial_rate_step(int dbm, bool wide80, unsigned base_step) {
+  if (!wide80 || dbm <= -120) return base_step;
+  unsigned want = base_step;
+  if (dbm >= -46) want = 5u;
+  else if (dbm >= -54) want = 4u;
+  return want > base_step ? want : base_step;
+}
+
+/* Per-retry rate fallback (#91): when a unicast data frame (such as a TCP ACK)
+ * fails at a high MCS, step down on retry 1 and fall back to robust Legacy 24
+ * (step 0) on retry 2+ so brief SNR dips never stall a transfer into HTTP 408. */
+inline unsigned retry_rate_step(unsigned current_step, unsigned attempts) {
+  if (attempts == 0) return current_step;
+  if (attempts == 1) return current_step > 2 ? current_step - 2 : 0u;
+  return 0u;
+}
 
 
 /* ---- Sending with Block Ack (experimental --aggregate), from ForbiddenItlwm's
@@ -403,33 +443,39 @@ inline size_t build_qos_data(const uint8_t *in, size_t length, uint8_t tid, uint
 /* The A-MPDU path only while a bulk send runs: short exchanges such as a
  * connection's setup stay on the monitor queue, where the host resends a
  * frame lost while the peer is away (the firmware's aggregate queue does
- * not, and those stalled through it upstream). Trigger aggressively (24
- * payload frames in 250 ms, ~35 KB) so even medium files enter A-MPDU fast. */
+ * not, and those stalled through it upstream). Trigger immediately once 6
+ * payload frames (~9 KB; 4 frames / ~6 KB if already agreed) arrive within
+ * 100 ms so the very first file upload enters A-MPDU in a few milliseconds. */
 constexpr uint64_t kBaTxCheckUS = 250000;
-constexpr uint32_t kBaTxBulkFrames = 24, kBaTxQuietFrames = 8, kBaTxQuietChecks = 4;
+constexpr uint64_t kBaTxEntryCheckUS = 100000;
+constexpr uint32_t kBaTxBulkFrames = 6, kBaTxQuietFrames = 8, kBaTxQuietChecks = 4;
 struct BaTxBulk {
   uint64_t last_us = 0;
   uint32_t last_frames = 0, quiet_checks = 0;
   bool bulk = false;
   /* `frames` counts payload-sized unicast data frames to the peer. True on a change. */
   bool note(uint64_t now_us, uint32_t frames, bool fast_entry) {
-    const bool short_sample = fast_entry && !bulk;
-    const uint64_t sample = short_sample ? 100000ULL : kBaTxCheckUS;
-    const uint32_t entry = short_sample ? 8u : kBaTxBulkFrames;
+    const uint64_t sample = !bulk ? kBaTxEntryCheckUS : kBaTxCheckUS;
+    const uint32_t entry = fast_entry ? 4u : kBaTxBulkFrames;
     if (!last_us) {
       last_us = now_us;
       last_frames = frames;
       return false;
     }
-    if (now_us - last_us < sample) return false;
     const uint32_t delta = frames - last_frames;
+    if (!bulk && delta >= entry) {
+      last_us = now_us;
+      last_frames = frames;
+      quiet_checks = 0;
+      bulk = true;
+      return true;
+    }
+    if (now_us - last_us < sample) return false;
     last_us = now_us;
     last_frames = frames;
     if (!bulk) {
       quiet_checks = 0;
-      if (delta < entry) return false;
-      bulk = true;
-      return true;
+      return false;
     }
     if (delta >= kBaTxQuietFrames) {
       quiet_checks = 0;

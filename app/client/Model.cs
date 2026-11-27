@@ -21,19 +21,25 @@ public abstract class Observable : INotifyPropertyChanged
 public sealed class Device : Observable
 {
     public required string Id { get; init; }
-    string _name = "", _model = "", _status = L.T("dev.ready");
+    string _name = "", _model = "", _status = L.T("dev.ready"), _protocol = "airdrop";
     double _progress;
     bool _busy;
     public string Name { get => _name; set { Set(ref _name, value); Raise(nameof(Glyph)); } }
     public string Model { get => _model; set { Set(ref _model, value); Raise(nameof(Glyph)); } }
+    public string Protocol { get => _protocol; set { Set(ref _protocol, value); Raise(nameof(IsMta)); } }
+    /* Android Share (MTA) only: relay pairs AirDrop with MTA, never with LocalSend. */
+    public bool IsMta => Protocol == "mta2";
     public string Glyph
     {
         get
         {
             if (Model.StartsWith("Mac", StringComparison.OrdinalIgnoreCase)) return "\uE7F8";
-            if (Model.StartsWith("iPad", StringComparison.OrdinalIgnoreCase)) return "\uE70A";
+            if (Model.StartsWith("iPad", StringComparison.OrdinalIgnoreCase) ||
+                Model.Contains("Tablet", StringComparison.OrdinalIgnoreCase) ||
+                Model.Contains("Pad", StringComparison.OrdinalIgnoreCase)) return "\uE70A";
             if (Model.StartsWith("iPhone", StringComparison.OrdinalIgnoreCase)) return "\uE8EA";
-            if (Name.Contains("iPad", StringComparison.OrdinalIgnoreCase)) return "\uE70A";
+            if (Name.Contains("iPad", StringComparison.OrdinalIgnoreCase) ||
+                Name.Contains("Pad", StringComparison.OrdinalIgnoreCase)) return "\uE70A";
             if (Name.Contains("Mac", StringComparison.OrdinalIgnoreCase)) return "\uE7F8";
             return "\uE8EA";
         }
@@ -69,33 +75,27 @@ public sealed class Request : Observable
     public string Wants => L.F("ask.wants", What);
 }
 
-public sealed class Received
-{
-    public required string Name { get; init; }
-    public required string Path { get; init; }
-    public required string From { get; init; }
-    public DateTime When { get; init; } = DateTime.Now;
-    /// <summary>The transfer broke off: shown in red, nothing to open.</summary>
-    public bool Failed { get; init; }
-    public string WhenText => When.ToString("HH:mm");
-}
-
 public sealed class AppModel : Observable
 {
     public ObservableCollection<Device> Devices { get; } = [];
     public ObservableCollection<Request> Requests { get; } = [];
     public ObservableCollection<string> Files { get; } = [];
-    public ObservableCollection<Received> ReceivedFiles { get; } = [];
+    public ObservableCollection<TransferRecord> History { get; } = [];
     /// <summary>Files sent to this PC were saved: the radar's hub turns green for a moment.</summary>
     public event EventHandler? Stored;
     public void RaiseStored() => Stored?.Invoke(this, EventArgs.Empty);
     string _status = L.T("status.connecting"), _detail = "";
-    bool _looking, _radioOn, _allow = true, _updatePreview;
+    bool _looking, _discoveryBeaconUnavailable, _radioOn, _allow = true, _updatePreview;
     string _air = "service_stopped", _mode = "", _ssid = "", _update = "";
     int _channel;
     public string Status { get => _status; set => Set(ref _status, value); }
     public string Detail { get => _detail; set => Set(ref _detail, value); }
     public bool Looking { get => _looking; set => Set(ref _looking, value); }
+    public bool DiscoveryBeaconUnavailable
+    {
+        get => _discoveryBeaconUnavailable;
+        set => Set(ref _discoveryBeaconUnavailable, value);
+    }
     /// <summary>The radio is on and AirDrop listens (the radar's ripples run).</summary>
     public bool RadioOn { get => _radioOn; set => Set(ref _radioOn, value); }
     /// <summary>
@@ -116,4 +116,11 @@ public sealed class AppModel : Observable
     public string Portal { get => _portal; set => Set(ref _portal, value); }
     /// <summary>Receiving allowed (visible to others).</summary>
     public bool Allow { get => _allow; set => Set(ref _allow, value); }
+    bool _mtaOn, _mtaRelay;
+    /// <summary>Experimental Android Mutual Transmission Alliance (v2 LAN) enabled.</summary>
+    public bool MtaOn { get => _mtaOn; set => Set(ref _mtaOn, value); }
+    bool _localSendOn;
+    public bool LocalSendOn { get => _localSendOn; set => Set(ref _localSendOn, value); }
+    /// <summary>Experimental Apple &lt;-&gt; Android relay mode enabled.</summary>
+    public bool RelayOn { get => _mtaRelay; set => Set(ref _mtaRelay, value); }
 }

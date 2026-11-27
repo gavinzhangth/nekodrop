@@ -32,11 +32,14 @@ struct Firmware {
   uint32_t phy_config = 0;
   uint32_t calib_event_trigger = 0, calib_flow_trigger = 0;
   uint8_t ucode_api[16] = {};  /* bit per IWX_UCODE_TLV_API_* */
-  uint8_t capa[20] = {};       /* MA API 89 defines a fifth capability word */
+  uint8_t capa[24] = {};       /* bit per IWX_UCODE_TLV_CAPA_* (API 100 uses bit 128) */
   std::vector<FwCmdVersion> cmd_versions;
-  /* AX210 family: the image loader the card runs before the firmware. */
+  /* AX210/Bz families: the image loader the card runs before the firmware, and
+   * optional embedded PNVM data (TLV 74, present in BE200 API 100). */
   const uint8_t *iml = nullptr;
   size_t iml_len = 0;
+  const uint8_t *pnvm = nullptr;
+  size_t pnvm_len = 0;
 
   bool load(const std::string &path, std::string &error);
   bool parse(std::vector<uint8_t> bytes, std::string &error);
@@ -64,6 +67,6 @@ bool parse_pnvm(const std::vector<uint8_t> &raw, uint32_t mac, uint32_t rf,
 struct FwAlive {
   uint16_t status = 0;
   std::array<uint32_t, 3> sku{};
-  uint32_t lmac_error = 0, umac_error = 0;
+  uint32_t lmac_error = 0, lmac2_error = 0, umac_error = 0;
 };
 bool decode_alive(uint8_t notif_ver, const uint8_t *payload, size_t len, FwAlive &alive);

@@ -194,7 +194,8 @@ public partial class RadarView : UserControl
 
     void OnModel(object? s, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(AppModel.Air) or nameof(AppModel.Detail)) Update();
+        if (e.PropertyName is nameof(AppModel.Air) or nameof(AppModel.Detail) or
+            nameof(AppModel.DiscoveryBeaconUnavailable) or nameof(AppModel.MtaOn) or nameof(AppModel.RelayOn) or nameof(AppModel.LocalSendOn)) Update();
     }
 
     void View_Checked(object sender, RoutedEventArgs e)
@@ -213,21 +214,27 @@ public partial class RadarView : UserControl
     {
         var air = A.Model.Air;
         var none = A.Model.Devices.Count == 0;
-        var blocked = air is "off" or "error" or "service_stopped" or "no_adapter";
+        var mtaActive = A.Model.MtaOn || A.Model.LocalSendOn; /* LAN sharing works without the radio */
+        var ready = air == "ready" || (mtaActive && !none);
+        var blocked = !mtaActive && air is "off" or "error" or "service_stopped" or "no_adapter";
         // The list shows devices only; every other state is drawn on the radar.
-        var list = !blocked && air == "ready" && !none && ShowList;
+        var list = !blocked && ready && !none && ShowList;
 
         Blocked.Visibility = blocked ? Visibility.Visible : Visibility.Collapsed;
         RadarLayer.Visibility = !blocked && !list ? Visibility.Visible : Visibility.Collapsed;
         ListLayer.Visibility = list ? Visibility.Visible : Visibility.Collapsed;
         RadarChoice.IsEnabled = A.Model.Devices.Count <= RadarGeometry.MaxOnRadar;
-        RadarItems.Visibility = air == "ready" ? Visibility.Visible : Visibility.Collapsed;
+        RadarItems.Visibility = ready ? Visibility.Visible : Visibility.Collapsed;
 
         if (blocked) ShowBlocked(air);
 
         // Below the hub: looking (no device yet), standby, starting.
         string title = "", text = "", button = "";
-        if (air == "ready" && none) { title = L.T("radar.looking"); text = L.T("radar.lookingHint"); }
+        if (air == "ready" && none)
+        {
+            title = L.T("radar.looking");
+            text = L.T(A.Model.DiscoveryBeaconUnavailable ? "radar.noBeacon" : "radar.lookingHint");
+        }
         else if (air == "standby") { text = L.T("radar.standby"); button = L.T("radar.wake"); }
         else if (air == "starting") { text = L.T("status.starting"); }
         HintTitle.Text = title;
@@ -273,7 +280,7 @@ public partial class RadarView : UserControl
         switch (A.Model.Air)
         {
             case "off": A.Service.SetMode("concurrent"); break;
-            case "error": A.Service.Wake(); break;
+            case "error": A.Service.Wake(retry: true); break;
             case "service_stopped": App.StartService(); break;
             default: A.ShowSettings("hardware"); break;
         }
@@ -422,7 +429,8 @@ public partial class RadarView : UserControl
         if (files.Count == 0)
         {
             var dlg = new Microsoft.Win32.OpenFileDialog { Multiselect = true, Title = L.T("pick.files") };
-            if (dlg.ShowDialog(Window.GetWindow(this)) != true) return;
+            var owner = Window.GetWindow(this);
+            if (owner is null || Native.ShowDialog(owner, dlg, dlg.Title) != true) return;
             foreach (var f in dlg.FileNames) files.Add(f);
         }
         A.SendTo(d);

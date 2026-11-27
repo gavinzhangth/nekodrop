@@ -15,9 +15,11 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "iwx_rx_ba.h"
 #include "sta_device.h"
 #include "tap.h"
 #include "wpa3.h"
@@ -31,12 +33,22 @@ struct StaConfig {
   bool open = false;
   std::string tap;        /* TAP adapter name or GUID; empty: the first */
   unsigned max_width = 80;
-  /* Receive Block Ack sessions with the AP. Off by default until the host
-   * reorders by BAID/NSSN as Linux does: requests are declined (status 37)
-   * and the AP sends unaggregated (Codex review #24, agreed fix). */
-  bool block_ack = false;
+  /* Receive Block Ack sessions with the AP. Unset: the active backend
+   * chooses; sta.conf writes 0/1 from the experimental data-plane switch. */
+  std::optional<bool> block_ack;
+  /* 0: write TAP on the station RX thread. 2: queue and use two writer
+   * threads, so the RX thread does not wait for TAP WriteFile. Same switch. */
+  unsigned tap_writers = 0;
+  /* Experimental Wi-Fi 6: ask an HE access point for HE (802.11ax) when the
+   * card can; an AP without HE is joined as before. Off by default. */
+  bool he = false;
+  /* Optional air MAC address (e.g. Windows' Wi-Fi MAC, #96): used over 802.11
+   * and translated at the TAP boundary so factory OUI MACs work without
+   * tap-windows6 rejecting non-locally-administered NetworkAddress overrides. */
+  bool has_mac = false;
+  uint8_t mac[6] = {};
 
-  /* key=value lines: ssid, bssid, channel, passphrase, psk, open, tap, width, ba. */
+  /* key=value lines: ssid, bssid, channel, passphrase, psk, open, tap, width, ba, tap_writers, he, mac. */
   bool load(const std::string &path, std::string &error);
 };
 
@@ -53,12 +65,21 @@ public:
   void on_frame(const RxFrame &f);
   /* An Ethernet frame Windows sent on the TAP adapter. */
   void on_ethernet(const uint8_t *frame, size_t len);
+  /* Batch TAP TX doorbells across a single inbox drain when TX A-MPDU is active. */
+  void begin_tx_batch() { _tx_batching = true; _tx_batch_dirty = false; }
+  bool flush_tx();
+  bool tx_pending() const { return !_tx_wait.empty() || _dev.sta_tx_agg_queued() > 0; }
+  bool tx_ba_active() const { return _tx_ba_state == TxBaState::Active; }
   /* Timers: call every few milliseconds from the device thread. */
   void tick(uint64_t now_us);
   void stop();
 
   State state() const { return _state; }
   const char *state_name() const;
+  /* Why the network's security cannot be joined ("" when it can or is not
+   * known yet): "tkip-group" (WPA/WPA2 mixed: CCMP pairwise, TKIP group),
+   * "no-ccmp" (TKIP only) or "wep-or-wpa" (no RSN element: WEP or WPA1). */
+  const std::string &unsupported() const { return _unsupported; }
   TapAdapter &tap() { return _tap; }
   uint64_t rx_packets() const { return _rx_packets; }
   uint64_t tx_packets() const { return _tx_packets; }
@@ -73,8 +94,19 @@ public:
   /* Data frames from the AP and why some never reached Windows. */
   struct RxStats {
     uint64_t data = 0, unicast = 0, undecrypted = 0, not_llc = 0, amsdu = 0, tap_failed = 0;
+    /* Last data frame's firmware rate flags, for the health line: width bits
+     * 11-13, VHT/HT MCS in the low bits. */
+    uint32_t last_rate = 0;
+    uint8_t last_rate_width = 0, last_rate_mcs = 0;
   };
   const RxStats &rx_stats() const { return _rx; }
+  /* Off the AP's channel while AWDL carries a transfer (sta_yield.h): a null
+   * frame with the power-management bit asks the AP to buffer, then the
+   * backend pauses the link; false brings it back and clears the bit.
+   * Windows' frames are dropped meanwhile. False if the backend cannot. */
+  bool set_yield(bool on);
+  bool yielded() const { return _yield; }
+  uint64_t yield_dropped() const { return _yield_dropped; }
   /* Leaves and joins again in 5 s (the radio's stall watchdog). */
   void rejoin(const std::string &why) {
     if (_state != State::Idle && _state != State::Failed) fail(why);
@@ -106,6 +138,7 @@ private:
   void learn_beacon(const uint8_t *f, size_t len);
   void fail(const std::string &why);
   bool send_data(const uint8_t *da, uint16_t ethertype, const uint8_t *payload, size_t len, bool protect);
+  void send_null(bool power_save);
   bool derive_ptk(const uint8_t anonce[32], uint8_t out[48]);
   /* The KCK (and KEK at +16) of the handshake in progress: the pending PTK
    * during a rekey, else the one in use. */
@@ -122,9 +155,14 @@ private:
   TapAdapter _tap;
   StaConfig _cfg;
   std::array<uint8_t, 6> _addr{};
+  std::array<uint8_t, 6> _tap_mac{};
+  bool _mac_nat = false;
   State _state = State::Idle;
   uint64_t _now = 0, _state_since = 0, _last_try = 0;
   unsigned _tries = 0, _joins = 0;
+  /* set_yield: the null frame goes first, the link pauses at _yield_at. */
+  bool _yield = false, _yield_paused = false, _yield_unsupported = false;
+  uint64_t _yield_at = 0, _yield_dropped = 0;
 
   /* Key management: AKM suite type in 00-0F-AC (0 = none, an open network). */
   enum class Akm : uint8_t { None = 0, Psk = 2, PskSha256 = 6, Sae = 8, Owe = 18 };
@@ -132,9 +170,14 @@ private:
   bool _pmf = false; /* management frame protection negotiated */
 
   /* What the beacon told us. */
-  bool _beacon_seen = false, _ap_rsn = false, _ap_ht = false, _ap_vht = false, _ap_2ss = false;
+  bool _beacon_seen = false, _ap_rsn = false, _ap_ht = false, _ap_vht = false, _ap_2ss = false, _ap_wmm = false;
   bool _ap_pairwise_ccmp = true, _ap_mfpc = false, _ap_mfpr = false, _ap_bip_cmac = true, _ap_h2e_only = false;
+  bool _ap_rsn_any = false;      /* an RSN element at all, whatever its ciphers */
+  uint8_t _ap_group_cipher = 0;  /* RSN group cipher suite type (2 TKIP, 4 CCMP), 0 unknown */
+  std::string _unsupported;
   uint32_t _ap_akms = 0; /* bit n: AKM 00-0F-AC:n offered */
+  uint16_t _ap_rsn_caps = 0;
+  std::vector<uint8_t> _ap_rsn_raw;
 
   /* SAE (WPA3-Personal) */
   enum class SaeStep : uint8_t { None, Committed, Confirmed };
@@ -156,6 +199,8 @@ private:
   uint16_t _ap_ht_cap = 0, _ap_vht_mcs = 0xffff;
   uint8_t _ap_ampdu = 0;
   uint32_t _ap_vht_cap = 0;
+  sta_he::ApHe _ap_he;   /* from the beacon */
+  bool _he_asked = false; /* the last association request carried HE Capabilities */
   std::vector<uint8_t> _ap_rates;
 
   /* WPA2 */
@@ -183,7 +228,18 @@ private:
   std::vector<uint8_t> _rsn_ie;
 
   std::deque<std::vector<uint8_t>> _addba_answers;
-  uint16_t _mgmt_seq = 0;
+  /* Station TX Block Ack (TID 0, A-MPDU) gated by _cfg.block_ack. */
+  enum class TxBaState : uint8_t { Idle, Asking, Active, Failed };
+  TxBaState _tx_ba_state = TxBaState::Idle;
+  uint8_t _tx_ba_token = 0;
+  unsigned _tx_ba_tries = 0;
+  uint64_t _tx_ba_last_ask = 0;
+  bool _tx_batching = false, _tx_batch_dirty = false;
+  struct PendingEth { std::vector<uint8_t> frame; bool protect = false; };
+  std::deque<PendingEth> _tx_wait;
+  bool transmit_qos_agg(const uint8_t *da, uint16_t ethertype, const uint8_t *payload, size_t len, bool protect, bool kick);
+  uint16_t _mgmt_seq = 0, _qos_seq = 0;
+  iwx::RxBaReorder _rx_reorder;
   uint64_t _rx_packets = 0, _tx_packets = 0, _tx_unicast = 0, _rx_bytes = 0, _tx_bytes = 0;
   RxStats _rx;
 };
