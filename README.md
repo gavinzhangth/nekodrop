@@ -97,7 +97,8 @@ Quick summary of currently active cards:
 | Intel Wi-Fi 6E AX411 / Killer AX1690 (CNVi) | same IDs as AX211 | `so-a0-gf4-a0-68` + PNVM (`iwx`, Concurrent & On-Demand) | 🧪 recognized and firmware boots ([#25](../../issues/25)); has the AX211's 0.1.31 fix, awaiting confirmation |
 | Intel Wi-Fi 6 AX203 / 9560 on So | same IDs as AX211 | `so-a0-hr/jf-b0-68` (`iwx`, Concurrent & On-Demand) | ⚠️ untested |
 | **Realtek RTL8852CE** | `10EC:C852` | embedded (`devourer`, On-Demand only) | ⚠️ built in, no user report yet |
-| Intel SnJ `2726`, QnJ `2720`, Meteor Lake `7E40`/`2729` | `8086:` | not shipped upstream | ❌ |
+| Intel Meteor Lake (Ma) | `8086:7E40` / `2729` | MA-B0/GF API 89 + PNVM | Offline port in progress; device takeover disabled. [Porting notes](PORTING-MTL.md) |
+| Intel SnJ `2726`, QnJ `2720` | `8086:` | no firmware in the pinned ForbiddenItlwm package | ❌ |
 | Intel BE200 / BE201 (Wi-Fi 7) | `8086:` | no upstream driver | ❌ |
 | **MediaTek MT7902** | `14C3:7902` | linux-firmware `WIFI_RAM_CODE_MT7902_1` (`mt76` port, Concurrent (5 GHz Wi-Fi) & On-Demand) | ⚠️ built in; AirDrop both ways on one card (~15 MB/s receive, ~5 MB/s send); Concurrent tested on one card (Wi-Fi beside AirDrop ~3.5 MB/s down, ~1.3 MB/s up) |
 | Other Realtek, MediaTek, Qualcomm, Broadcom | | | ❌ |

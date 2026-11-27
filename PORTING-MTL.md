@@ -11,6 +11,8 @@
 
 ## 当前 Windows 路径
 
+2026-11-27 复核了上游 `main@4b8e81e1bcf78bc81b394f125e4a4e8f9df0f205`。该版本 `cards.h` 仍拒绝 MA，另有两条功能分支 localsend、mta-relay。新出现的 #81 跟踪同 PCI ID、同 REV_20 的 **AX201 / SUBSYS_00748086**；维护者确认预览版仍未支持。它不是本机的 AX211 / 40908086。当前主线已经有 Bz 的 MLD 与分片 PNVM（含嵌入式 TLV 74），未来合并应保留该能力并复用它的 MLD 生命周期；MA API 89 的外部 PNVM、Gen3 描述符和具体命令版本要单独核实。本分支仍以 051c038 为基线。 [上游跟踪](https://github.com/zheznanohana/nekodrop/issues/81) · [当前设备表](https://github.com/zheznanohana/nekodrop/blob/4b8e81e1bcf78bc81b394f125e4a4e8f9df0f205/iwxradio/src/cards.h#L83)
+
 `installer/install.ps1` 的检测表、`CardCatalog.MatchActive` 和 `driver/regproxy/winawdl_regproxy.inf` 共同决定能否接管。现有 So AX211 经 `Supervisor`、`IwxBackend.BuildArgs` 启动无线进程，`IwxDevice::open → identify → Firmware::load → alloc_rings → start_hw → load_firmware → load_pnvm → run_init_sequence`。随后 `start_monitor` 建立监听 MAC、PHY、binding、站点和队列。`handle_mpdu` 与发送完成处理连接 `radio_main.cpp` 的设备循环。命名管道 `winawdl-radio` 对接 awdld；AWDL 同步、IPv6/mDNS、HTTPS 收发、BLE 唤醒、后台服务和资源管理器菜单可复用。 [无线入口](https://github.com/zheznanohana/nekodrop/blob/051c038/iwxradio/src/iwx.cpp#L930) · [服务和管道契约](docs/ADDING-A-CARD.md)
 
 默认路径的寄存器代理是 **UMDF 2**，通过 Windows 驱动框架访问 BAR，用户态后端使用 AWE DMA 并轮询。另一个可选路径 `kdriver/` 是 WiFiCx/KMDF，复用相同 HAL，经 WDF common buffer、BAR 和私有 IOCTL 提供服务。对第一种路径，预计框架可复用；产品启用至少还需适配 INF、服务、安装器及恢复表。是否需要内核改动取决于本机 BAR、IOMMU/DMA 可达性、签名政策和电源生命周期，不可只凭编译判定。两个 Wi-Fi Direct 虚拟适配器共享一个物理射频。 [架构](docs/DESIGN.md) · [内核路径](docs/KERNEL.md)

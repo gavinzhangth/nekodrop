@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Which Intel card this is and how to drive it: itlwm's iwx_devices table
  * (transport parameters by PCI device ID) and iwl_dev_info_table (firmware by
- * MAC type, step and radio type), reduced to the cards whose firmware
- * ForbiddenItlwm ships (API 68). Pure data, so the self-test can check it. */
+ * MAC type, step and radio type). Shipping radios use ForbiddenItlwm API 68.
+ * The MA profile identifies an offline linux-firmware test image. */
 #pragma once
 
 #include <cstdint>
