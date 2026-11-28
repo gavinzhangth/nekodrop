@@ -216,6 +216,10 @@ int IwxDevice::mld_sec_key_remove(uint32_t key_id, uint32_t key_flags) {
 }
 
 bool IwxDevice::sta_join(const StaParams &p) {
+  if (cards::is_meteor_lake(_proxy.device())) {
+    _log("MA station mode is not supported");
+    return false;
+  }
   if (use_mld()) {
     if (!_queue_enabled) return false; /* the listener comes first */
     sta_leave();

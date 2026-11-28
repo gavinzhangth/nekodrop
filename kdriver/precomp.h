@@ -59,6 +59,7 @@ struct NEKO_DEVICE {
   WDFDMAENABLER Dma;
   volatile UCHAR *Bar;
   SIZE_T BarLength;
+  BOOLEAN TimerRequested;
   TLV_CONTEXT Tlv;
   UCHAR Address[6];        /* the station's MAC: the card's permanent address */
   ULONG DataFormat;        /* 0: 802.11 frames on the data path, 1: Ethernet */

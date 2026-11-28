@@ -1,0 +1,186 @@
+# Read-only by default. The separate capture switch is for an approved local
+# console session with an OS-accepted, kernel-signed package and Intel backup.
+[CmdletBinding(DefaultParameterSetName='Inventory')]
+param(
+  [Parameter(Mandatory,ParameterSetName='Capture')][switch]$CaptureAndRestore,
+  [Parameter(Mandatory,ParameterSetName='Capture')][string]$IntelBackupInf,
+  [Parameter(ParameterSetName='Capture')][string]$ProbePackage,
+  [Parameter(Mandatory,ParameterSetName='Test')][switch]$SelfTest
+)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot -Parent
+$hardware = 'PCI\VEN_8086&DEV_7E40&SUBSYS_40908086&REV_20'
+$enumPath = 'HKLM:\SYSTEM\CurrentControlSet\Enum'
+
+function Invoke-CaptureTransaction($bind, $read, $restore) {
+  try {
+    & $bind
+    & $read
+  } finally {
+    & $restore
+  }
+}
+function Test-FreshReport([string]$text, [long]$start) {
+  $header = '^v=1 time=(\d+) pci=8086:7e40 subsys=40908086 pciRev=20 CSR_HW_REV=0x[0-9a-f]{8} CSR_HW_RF_ID=0x[0-9a-f]{8} '
+  $fields = 'mac=[0-9a-f]+ macStep=[0-9a-f] rf=[0-9a-f]+ rfStep=[0-9a-f] dash=[0-9a-f] flavor=[0-9a-f] cdb=[01] jacket=[01] source=csr '
+  if ($text -notmatch ($header + $fields + 'status=[a-z-]+ prefix=[a-z0-9-]* offlineApi=\d+$')) { return $false }
+  [long]$time = 0
+  return [long]::TryParse($Matches[1], [ref]$time) -and $time -ge $start -and $time -le [DateTime]::UtcNow.ToFileTimeUtc()
+}
+if ($SelfTest) {
+  foreach ($failure in 'none','bind','read','restore') {
+    $steps = [Collections.Generic.List[string]]::new()
+    $caught = $null
+    try {
+      Invoke-CaptureTransaction { $steps.Add('bind'); if ($failure -eq 'bind') { throw 'bind' } } {
+        $steps.Add('read'); if ($failure -eq 'read') { throw 'read' }
+      } { $steps.Add('restore'); if ($failure -eq 'restore') { throw 'restore' } }
+    } catch { $caught = $_.Exception.Message }
+    $want = if ($failure -eq 'bind') { 'bind,restore' } else { 'bind,read,restore' }
+    if (($steps -join ',') -ne $want -or ($failure -ne 'none' -and $caught -ne $failure) -or
+        ($failure -eq 'none' -and $caught)) { throw "transaction regression: $failure" }
+  }
+  $sample = 'v=1 time=42 pci=8086:7e40 subsys=40908086 pciRev=20 CSR_HW_REV=0x00000441 CSR_HW_RF_ID=0x0010d000 mac=44 macStep=1 rf=10d rfStep=0 dash=0 flavor=0 cdb=0 jacket=0 source=csr status=offline-candidate prefix=iwlwifi-ma-b0-gf-a0 offlineApi=89'
+  if (!(Test-FreshReport $sample 41) -or (Test-FreshReport $sample 43) -or
+      (Test-FreshReport ($sample.Replace('7e40','2729')) 41) -or
+      (Test-FreshReport ($sample.Replace('source=csr','')) 41)) { throw 'capture identity/freshness regression' }
+  'Probe transaction and report checks passed (simulated)'
+  return
+}
+
+function Get-Binding([string]$instance) {
+  $key = Get-ItemProperty -LiteralPath "$enumPath\$instance"
+  $class = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$($key.Driver)"
+  [pscustomobject]@{ InstanceId=$instance; Provider=$class.ProviderName; Version=$class.DriverVersion
+    Inf=$class.InfPath; Section=$class.InfSection; Service=$key.Service }
+}
+function Get-ProbeRecord([string]$instance) {
+  $parameters = Get-Item -LiteralPath "$enumPath\$instance\Device Parameters" -ErrorAction SilentlyContinue
+  if ($parameters) { $parameters.GetValue('NekodropMtlProbeV1', $null) }
+}
+if (!$CaptureAndRestore) {
+  foreach ($model in (Get-ChildItem -LiteralPath "$enumPath\PCI" | Where-Object PSChildName -match '^VEN_8086&DEV_(7E40|2729)&')) {
+    foreach ($key in (Get-ChildItem -LiteralPath $model.PSPath)) {
+      $id = "PCI\$($model.PSChildName)\$($key.PSChildName)"
+      Get-Binding $id
+      Get-ProbeRecord $id
+    }
+  }
+  return
+}
+
+function Get-OnlyPresentInstance {
+  # UpdateDriverForPlugAndPlayDevices matches every device that publishes the ID.
+  # Verify the actual hardware-ID lists, including IDs below the first entry.
+  $devices = @(Get-PnpDevice -PresentOnly)
+  $properties = Get-PnpDeviceProperty -InstanceId $devices.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds'
+  $matchesHere = @($properties | Where-Object { $_.Data -contains $hardware })
+  if ($matchesHere.Count -ne 1) { throw "Expected one present device matching $hardware" }
+  Get-PnpDevice -InstanceId $matchesHere[0].InstanceId
+}
+function Get-PublishedProbe {
+  # Compare exact package bytes. Never delete a package based on its name or provider alone.
+  foreach ($inf in (Get-ChildItem "$env:windir\INF" -Filter 'oem*.inf' -File | Where-Object Length -eq $probeLength)) {
+    if ((Get-FileHash -LiteralPath $inf.FullName).Hash -eq $probeHash) { $inf.Name }
+  }
+}
+function Set-Binding([string]$inf) {
+  if ((Get-OnlyPresentInstance).InstanceId -ne $id) { throw 'Present device identity changed' }
+  $reboot = $false
+  if (![MtlProbeSetup]::UpdateDriverForPlugAndPlayDevices([IntPtr]::Zero, $hardware, $inf, 5, [ref]$reboot)) {
+    throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+  }
+  if ($reboot) { throw 'PnP reports a required reboot. Follow MTL-RECOVERY.md at the local console.' }
+}
+function Test-OriginalBinding {
+  try {
+    $now = Get-Binding $id
+    return ($now.Inf -eq $baseline.Inf -and $now.Provider -eq $baseline.Provider -and $now.Version -eq $baseline.Version -and
+      $now.Service -eq $baseline.Service -and (Get-PnpDevice -InstanceId $id).Status -eq 'OK')
+  } catch { return $false }
+}
+function Confirm-PackageMember($catalog, $file) {
+  & $toolset.SignTool verify /q /kp /c $catalog $file
+  if ($LASTEXITCODE) { throw "Kernel-policy catalog verification failed for $file" }
+}
+
+if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Approved capture requires a local elevated console.' }
+function Invoke-ApprovedCapture {
+$present = Get-OnlyPresentInstance
+$id = $present.InstanceId
+$baseline = Get-Binding $id
+if ($present.Status -ne 'OK' -or $baseline.Provider -notmatch '^Intel' -or
+    $baseline.Service -notmatch '^Netwtw' -or $baseline.Inf -notmatch '^oem\d+\.inf$') { throw 'Expected a healthy Intel baseline' }
+$original = (Get-Item -LiteralPath $IntelBackupInf).FullName
+if ((Get-FileHash -LiteralPath $original).Hash -ne (Get-FileHash -LiteralPath "$env:windir\INF\$($baseline.Inf)").Hash) {
+  throw 'Backup INF differs from the active published Intel INF'
+}
+if (!$ProbePackage) { $ProbePackage = Join-Path $repo 'build\kdriver-probe\package' }
+$probeInf = (Get-Item -LiteralPath (Join-Path $ProbePackage 'nekodrop-mtl-probe.inf')).FullName
+$probeHash = (Get-FileHash -LiteralPath $probeInf).Hash
+$probeLength = (Get-Item -LiteralPath $probeInf).Length
+if ($probeHash -ne (Get-FileHash -LiteralPath "$repo\kdriver\probe\nekodrop-mtl-probe.inf").Hash) { throw 'Unexpected diagnostic INF' }
+if (@(Get-PublishedProbe).Count) { throw 'Diagnostic package already staged. Review its ownership before capture.' }
+. "$PSScriptRoot\toolchain.ps1"
+$toolset = Initialize-Toolchain
+$pkg = Split-Path $probeInf
+Confirm-PackageMember "$pkg\nekodrop-mtl-probe.cat" $probeInf
+Confirm-PackageMember "$pkg\nekodrop-mtl-probe.cat" "$pkg\nekodrop-mtl-probe.sys"
+# Export the currently bound package with Windows, independent of the supplied
+# backup. Restore from this complete distribution directory.
+$session = Join-Path $repo ("build\mtl-recovery\probe-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $session | Out-Null
+& pnputil /export-driver $baseline.Inf $session
+if ($LASTEXITCODE) { throw 'Cannot export current Intel package' }
+$restoreInf = @(Get-ChildItem $session -Recurse -Filter '*.inf' -File | Where-Object {
+  (Get-FileHash -LiteralPath $_.FullName).Hash -eq (Get-FileHash -LiteralPath $original).Hash })
+if ($restoreInf.Count -ne 1) { throw 'Export did not produce a unique matching Intel INF' }
+$restorePath = $restoreInf[0].FullName
+$baseline | ConvertTo-Json | Set-Content -LiteralPath "$session\baseline.json" -Encoding UTF8
+if (!('MtlProbeSetup' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class MtlProbeSetup {
+  [DllImport("newdev.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  public static extern bool UpdateDriverForPlugAndPlayDevices(IntPtr parent, string hardwareId,
+    string infPath, uint flags, out bool reboot);
+}
+'@
+}
+Write-Host "Recovery receipt and original driver: $session"
+if (!(Test-OriginalBinding)) { throw 'Intel binding changed during preflight' }
+$start = [DateTime]::UtcNow.ToFileTimeUtc()
+$capture = Invoke-CaptureTransaction { Set-Binding $probeInf } {
+  for ($i = 0; $i -lt 30; $i++) {
+    $report = Get-ProbeRecord $id
+    if (Test-FreshReport $report $start) {
+      $report | Set-Content -LiteralPath "$session\capture.txt" -Encoding UTF8
+      return $report
+    }
+    Start-Sleep -Seconds 1
+  }
+  throw 'No fresh probe record within 30 seconds'
+} {
+  # Even a failed update can leave the devnode partially rebound.
+  Set-Binding $restorePath
+  for ($i = 0; $i -lt 15 -and !(Test-OriginalBinding); $i++) { Start-Sleep -Seconds 1 }
+  if (!(Test-OriginalBinding)) { throw "Intel binding not restored. Use $session and MTL-RECOVERY.md." }
+  foreach ($published in (Get-PublishedProbe)) {
+    & pnputil /delete-driver $published | Out-Host
+    if ($LASTEXITCODE) { throw "Intel restored, but could not remove diagnostic package $published" }
+  }
+}
+Write-Output $capture
+if ($capture -notmatch ' status=offline-candidate ') { throw 'Intel restored. Silicon has no tested firmware profile.' }
+}
+$mutex = [Threading.Mutex]::new($false, 'Global\NekodropMtlProbeCapture')
+try {
+  try { $owned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
+  if (!$owned) { throw 'A probe capture is already running' }
+  Invoke-ApprovedCapture
+} finally {
+  if ($owned) { $mutex.ReleaseMutex() }
+  $mutex.Dispose()
+}

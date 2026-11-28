@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "iwxreg.h"
+#include "tx_queue.h"
 
 namespace {
 
@@ -72,6 +73,18 @@ uint8_t Firmware::notif_version(uint8_t group, uint8_t cmd) const {
 bool Firmware::load(const std::string &path, std::string &error) {
   std::vector<uint8_t> bytes;
   return plat_read_file(path, bytes, error) && parse(std::move(bytes), error);
+}
+
+bool Firmware::has_ma_listener_api() const {
+  // MA-89 declares MAC and LINK v2. An omitted STA_CONFIG entry selects v1
+  // in iwlwifi mvm/mld-sta.c and OpenBSD iwx_mld_add_sta_cmd.
+  const uint8_t sta = cmd_version(IWX_MAC_CONF_GROUP, IWX_STA_CONFIG_CMD);
+  return has_capa(kMldApi) && cmd_version(IWX_MAC_CONF_GROUP, IWX_MAC_CONFIG_CMD) == 2 &&
+         cmd_version(IWX_MAC_CONF_GROUP, IWX_LINK_CONFIG_CMD) == 2 &&
+         (sta == IWX_FW_CMD_VER_UNKNOWN || sta == 1) &&
+         cmd_version(IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) == 4 &&
+         cmd_version(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD) == 2 &&
+         queue_config_api(*this) == QueueConfigApi::V3;
 }
 
 bool Firmware::parse(std::vector<uint8_t> bytes, std::string &error) {

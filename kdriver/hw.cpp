@@ -15,6 +15,7 @@
 #include <wdmguid.h>
 
 #include "kplat_glue.h"
+#include "../iwxradio/src/ma_variant.h"
 
 static KSTART_ROUTINE NekoWorker;
 static void NekoLog(const char *line) { NEKO_LOG("%s", line); }
@@ -68,6 +69,10 @@ void NekoInitQueues(NEKO_DEVICE *dev) {
 }
 
 NTSTATUS NekoHwPrepare(NEKO_DEVICE *dev, WDFCMRESLIST translated) {
+  USHORT vendor = 0, device = 0, subsystem = 0;
+  NTSTATUS st = ReadPciIds(dev, &vendor, &device, &subsystem);
+  if (!NT_SUCCESS(st)) return st;
+  if (vendor != 0x8086 || ma::matches(device)) return STATUS_NOT_SUPPORTED;
   const ULONG count = WdfCmResourceListGetCount(translated);
   for (ULONG i = 0; i < count && !dev->Bar; i++) {
     PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(translated, i);
@@ -78,10 +83,6 @@ NTSTATUS NekoHwPrepare(NEKO_DEVICE *dev, WDFCMRESLIST translated) {
     dev->BarLength = d->u.Memory.Length;
   }
   if (!dev->Bar) return STATUS_DEVICE_CONFIGURATION_ERROR;
-
-  USHORT vendor = 0, device = 0, subsystem = 0;
-  NTSTATUS st = ReadPciIds(dev, &vendor, &device, &subsystem);
-  if (!NT_SUCCESS(st)) return st;
 
   WDF_DMA_ENABLER_CONFIG dmaConfig;
   WDF_DMA_ENABLER_CONFIG_INIT(&dmaConfig, WdfDmaProfileScatterGather64Duplex, 64 * 1024);
@@ -97,6 +98,7 @@ NTSTATUS NekoHwPrepare(NEKO_DEVICE *dev, WDFCMRESLIST translated) {
 
   /* Better timer resolution for the poll loop until interrupts drive it. */
   ExSetTimerResolution(10000, TRUE);
+  dev->TimerRequested = TRUE;
 
   char error[160] = {};
   dev->HomeChannel = 6;
@@ -130,6 +132,7 @@ NTSTATUS NekoHwPrepare(NEKO_DEVICE *dev, WDFCMRESLIST translated) {
 }
 
 void NekoHwRelease(NEKO_DEVICE *dev) {
+  if (!dev->Bar) return;
   if (dev->Thread) {
     InterlockedExchange(&dev->Stop, 1);
     KeSetEvent(&dev->Wake, IO_NO_INCREMENT, FALSE);
@@ -157,7 +160,10 @@ void NekoHwRelease(NEKO_DEVICE *dev) {
   for (LIST_ENTRY *l : lists) {
     while (!IsListEmpty(l)) NekoFrameFree(CONTAINING_RECORD(RemoveHeadList(l), NEKO_FRAME, Link));
   }
-  ExSetTimerResolution(0, FALSE);
+  if (dev->TimerRequested) {
+    ExSetTimerResolution(0, FALSE);
+    dev->TimerRequested = FALSE;
+  }
   if (dev->Bar) {
     MmUnmapIoSpace(const_cast<UCHAR *>(dev->Bar), dev->BarLength);
     dev->Bar = nullptr;

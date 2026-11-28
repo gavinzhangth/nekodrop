@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include "ma_variant.h"
 
 struct CardInfo {
   bool known = false;     /* false: `why` says what is missing */
@@ -50,7 +51,7 @@ inline uint16_t family_device(const std::string &name) {
   return 0;
 }
 
-constexpr bool is_meteor_lake(uint32_t device) { return device == 0x7e40 || device == 0x2729; }
+constexpr bool is_meteor_lake(uint32_t device) { return ma::matches(device); }
 
 constexpr uint32_t legacy_hw_rev(uint32_t raw) { return (raw & 0xfff0) | ((raw & 3) << 2); }
 
@@ -61,16 +62,12 @@ inline CardInfo select(uint16_t device, uint32_t raw_rev, uint32_t rf_id, uint16
   if (is_meteor_lake(device)) {
     c.name = "Intel Ma (Meteor Lake CNVi)";
     c.ax210 = true;
-    if (mac_type(raw_rev) != 0x44) {
-      c.why = "Meteor Lake PCI ID with missing or unexpected MAC type";
-    } else if ((raw_rev & 0xf) != 1) {
-      c.why = "Meteor Lake MAC step " + std::to_string(raw_rev & 0xf) + ": no validated firmware profile";
-    } else if (rf_type(rf_id) != 0x10d || rf_cdb(rf_id)) {
-      c.why = "Meteor Lake B0: offline firmware profile requires a GF radio without CDB";
-    } else {
-      c.firmware = "iwlwifi-ma-b0-gf-a0-89.ucode";
-      c.pnvm = "iwlwifi-ma-b0-gf-a0.pnvm";
-      c.why = "Meteor Lake B0/GF: " + c.firmware + " is for offline validation; radio bring-up is disabled";
+    const auto variant = ma::identify(device, raw_rev, rf_id);
+    c.why = std::string("Meteor Lake: ") + variant.status;
+    if (*variant.prefix) c.why += std::string(" ") + variant.prefix;
+    if (variant.offline_api) {
+      c.firmware = std::string(variant.prefix) + "-" + std::to_string(variant.offline_api) + ".ucode";
+      c.pnvm = std::string(variant.prefix) + ".pnvm";
     }
     return c;
   }

@@ -188,6 +188,10 @@ int main(int argc, char **argv) {
         failures++;
         continue;
       }
+      if (queue_config_api(fw) != QueueConfigApi::Legacy) {
+        std::printf("FAIL %s: expected legacy TX queue command\n", name);
+        failures++;
+      }
       size_t lmac = 0, umac = 0, paging = 0, seps = 0;
       for (const auto &s : fw.regular) {
         if (s.devoff == IWX_CPU1_CPU2_SEPARATOR_SECTION || s.devoff == IWX_PAGING_SEPARATOR_SECTION)

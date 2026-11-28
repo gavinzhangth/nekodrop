@@ -1,5 +1,6 @@
 # Builds kdriver\ into build\kdriver\nekodrop-wlan.sys (KMDF 1.33, NetAdapterCx 2.4,
 # WiFiCx 1.2) with MSVC and the WDK NuGet package. Not signed here.
+param([switch]$HardwareProbeOnly)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\toolchain.ps1"
 $repo = Split-Path $PSScriptRoot -Parent
@@ -32,6 +33,7 @@ $lib = @(
 $env:INCLUDE = $inc -join ';'
 $env:LIB = $lib -join ';'
 $out = Join-Path $repo 'build\kdriver'
+if ($HardwareProbeOnly) { $out = Join-Path $repo 'build\kdriver-probe' }
 New-Item -ItemType Directory -Force $out | Out-Null
 $defs = '/D_AMD64_', '/D_WIN64', '/DAMD64', '/DNTDDI_VERSION=0x0A000010', '/D_WIN32_WINNT=0x0A00',
         '/DKMDF_VERSION_MAJOR=1', '/DKMDF_VERSION_MINOR=33',
@@ -43,6 +45,18 @@ $shared = Join-Path $repo 'iwxradio\src'
 $common = '/nologo', '/c', '/kernel', '/GS-', '/Gy', '/Zp8', '/W4', '/WX', '/wd4324', '/O2', '/std:c++17', '/EHs-c-',
           '/GR-', '/utf-8', '/Zc:threadSafeInit-'
 # The WDF/WiFiCx glue: kernel headers only.
+if ($HardwareProbeOnly) {
+  $driverName = 'nekodrop-mtl-probe'
+  $infRoot = Join-Path $kdir 'probe'
+  $probeFlags = @($common | Where-Object { $_ -ne '/GS-' }) + '/GS'
+  & $tools.Cl @probeFlags /Zc:wchar_t- @defs "/I$shared" "/Fo$out\probe.obj" (Join-Path $infRoot 'driver.cpp')
+  if ($LASTEXITCODE) { throw "probe compile failed ($LASTEXITCODE)" }
+  $link = Join-Path (Split-Path $tools.Cl) 'link.exe'
+  & $link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:FxDriverEntry /NODEFAULTLIB "/OUT:$out\$driverName.sys" "$out\probe.obj" ntoskrnl.lib BufferOverflowFastFailK.lib wdfldr.lib wdfdriverentry.lib
+  if ($LASTEXITCODE) { throw "probe link failed ($LASTEXITCODE)" }
+} else {
+  $driverName = 'nekodrop-wlan'
+  $infRoot = $kdir
 $src = Get-ChildItem $kdir -Filter *.cpp | Where-Object Name -notmatch '^k(plat|proxy|dma|hal)\.cpp$' | ForEach-Object FullName
 & $tools.Cl @common /Zc:wchar_t- @defs /FIprecomp.h "/I$kdir" "/Fo$out\" @src
 if ($LASTEXITCODE -ne 0) { throw "compile failed ($LASTEXITCODE)" }
@@ -63,17 +77,25 @@ $link = Join-Path (Split-Path $tools.Cl) 'link.exe'
   netadaptercxstub.lib wificxstub.lib WificxTLVGenParse.lib ndis.lib wdmsec.lib
 if ($LASTEXITCODE -ne 0) { throw "link failed ($LASTEXITCODE)" }
 Get-Item (Join-Path $out 'nekodrop-wlan.sys') | Select-Object Name, Length
+}
 
 # Driver package: .sys + INF + firmware, catalog (signed on the target PC).
 $pkg = Join-Path $out 'package'
-if (Test-Path $pkg) { Remove-Item $pkg -Recurse -Force }
+if (Test-Path $pkg) {
+  $resolved = (Resolve-Path -LiteralPath $pkg).Path
+  if ($resolved -ne [IO.Path]::GetFullPath($pkg) -or
+      ((Get-Item -LiteralPath $pkg).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unexpected package directory: $resolved" }
+  Remove-Item -LiteralPath $resolved -Recurse -Force
+}
 New-Item -ItemType Directory -Force $pkg | Out-Null
-Copy-Item (Join-Path $out 'nekodrop-wlan.sys'), (Join-Path $kdir 'nekodrop-wlan.inf') $pkg
+Copy-Item (Join-Path $out "$driverName.sys"), (Join-Path $infRoot "$driverName.inf") $pkg
+if (!$HardwareProbeOnly) {
 $fw = Join-Path $repo 'third_party\ForbiddenItlwm\itlwm\firmware'
 Get-ChildItem $fw -Filter 'iwlwifi-Qu*-hr-b0-68.ucode' | Copy-Item -Destination $pkg
 Copy-Item (Join-Path $repo 'third_party\ForbiddenItlwm\iwlwifi-firmware-license') (Join-Path $pkg 'LICENSE.iwlwifi-firmware.txt')
+}
 if (Test-Path $tools.InfVerif) {
-  & $tools.InfVerif /w (Join-Path $pkg 'nekodrop-wlan.inf') | Out-Host
+  & $tools.InfVerif /w (Join-Path $pkg "$driverName.inf") | Out-Host
   if ($LASTEXITCODE -ne 0) { throw "InfVerif failed ($LASTEXITCODE)" }
 }
 & $tools.Inf2Cat "/driver:$pkg" /os:10_X64 /uselocaltime | Out-Null

@@ -1,0 +1,39 @@
+; Opt-in diagnostic package, scoped to the first test machine's subsystem.
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+CatalogFile=nekodrop-mtl-probe.cat
+DriverVer=11/17/2026,0.1.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTamd64.10.0...22000
+[Models.NTamd64.10.0...22000]
+%Device%=Probe,PCI\VEN_8086&DEV_7E40&SUBSYS_40908086
+[DestinationDirs]
+DefaultDestDir=13
+[SourceDisksNames]
+1=%Device%
+[SourceDisksFiles]
+nekodrop-mtl-probe.sys=1
+[Probe.NT]
+CopyFiles=Files
+[Files]
+nekodrop-mtl-probe.sys
+[Probe.NT.Services]
+AddService=nekodrop-mtl-probe,0x00000002,Service
+[Service]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\nekodrop-mtl-probe.sys
+[Probe.NT.Wdf]
+KmdfService=nekodrop-mtl-probe,Wdf
+[Wdf]
+KmdfLibraryVersion=1.33
+[Strings]
+Provider="nekodrop project"
+Device="nekodrop Meteor Lake hardware probe"

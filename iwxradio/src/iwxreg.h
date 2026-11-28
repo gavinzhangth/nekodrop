@@ -27,3 +27,8 @@ struct iwx_rx_transfer_desc {
 #pragma pack(pop)
 #pragma warning(pop)
 #endif
+
+inline bool iwx_command_failed(const iwx_cmd_header &hdr) {
+  return (hdr.group_id & IWX_CMD_FAILED_MSK) ||
+         ((hdr.group_id == IWX_LEGACY_GROUP || hdr.group_id == IWX_LONG_GROUP) && hdr.cmd == IWX_REPLY_ERROR);
+}

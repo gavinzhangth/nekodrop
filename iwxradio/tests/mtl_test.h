@@ -3,6 +3,10 @@
  * The byte buffers below stand in for DMA memory; no device is opened. */
 #pragma once
 #include "../src/pnvm_dma.h"
+#include "../src/tx_queue.h"
+#include "../src/iwx_channel.h"
+#include "../src/iwx_mpdu.h"
+#include "../src/awdl_policy.h"
 #include "../src/plat.h"
 
 inline int mtl_tests(const char *dir, const char *legacy_dir) {
@@ -20,7 +24,166 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
     if (length) std::memcpy(out.data() + pos + 8, body.data(), length);
   };
   std::string error;
+  for (const unsigned device : {0x7e40, 0x2729}) {
+    struct Case { unsigned rev, rf; const char *prefix; };
+    const Case cases[] = {
+      {0x440,0x10d7a3,"iwlwifi-ma-a0-gf-a0"}, {0x441,0x1010d100,"iwlwifi-ma-b0-gf4-a0"},
+      {0x442,0x105000,"iwlwifi-ma-c0-jf-b0"}, {0x442,0x108100,"iwlwifi-ma-c0-jf-b0"},
+      {0x441,0x10a000,"iwlwifi-ma-b0-hr-b0"}, {0x441,0x10c000,"iwlwifi-ma-b0-hr-b0"},
+      {0x44e,0x112f00,"iwlwifi-ma-a0-fm-z0"}, {0x44f,0x113e00,"iwlwifi-ma-z0-wh-a0"},
+      {0x444,0x114200,"iwlwifi-ma-e0-pe-c0"}
+    };
+    for (const auto &c : cases) {
+      const auto v = ma::identify(device, c.rev, c.rf);
+      check(std::strcmp(v.prefix, c.prefix) == 0 && !v.offline_api, c.prefix);
+    }
+    const auto gf = ma::identify(device, 0x441, 0x2010d7a3);
+    check(gf.offline_api == 89 && gf.rf_step == 7 && gf.dash == 10 && gf.flavor == 3 && gf.jacket,
+          "MA raw fields and offline firmware grant");
+    const ma::CrfSnapshot otp{0x02080410, 0}, wfpm{0x02000410, 16}, invalid{0x532, 0};
+    check(ma::identify(device, 0x441, 0, &otp).effective_rf == 0x1010d200 &&
+          ma::identify(device, 0x441, 0, &wfpm).from_crf &&
+          !ma::identify(device, 0x441, 0x0010d000, &wfpm).from_crf &&
+          !*ma::identify(device, 0x441, 0, &invalid).prefix &&
+          !*ma::identify(device, 0x441, ~0u, &otp).prefix &&
+          !*ma::identify(device, 0x441, 0).prefix,
+          "blank OTP needs trusted CRF/WFPM, direct CSR wins");
+    for (const auto &[crf, rf] : std::vector<std::pair<unsigned,unsigned>>{
+          {0x201,0x108},{0x202,0x105},{0x501,0x10c},{0x504,0x10a},{0x503,0x10a},
+          {0x410,0x10d},{0x910,0x112},{0xa10,0x113},{0xa30,0x114}}) {
+      const ma::CrfSnapshot snapshot{0x03000000u | crf, 16};
+      const auto v = ma::identify(device, 0x440, 0, &snapshot);
+      check(v.from_crf && v.rf == rf && v.rf_step == 3 && v.cdb, "CRF type/step and WFPM CDB mapping");
+    }
+  }
+  // Wire offsets from iwlwifi fw/api/rx.h. Construct the notification without
+  // using the C++ descriptor so a layout mistake cannot cancel in the test.
+  static_assert(IWX_RX_DESC_SIZE_V1 == 48 && sizeof(iwx_rx_mpdu_desc) == 64);
+  for (bool gen3 : {false, true}) {
+    const size_t prefix = gen3 ? 64 : 48;
+    std::vector<uint8_t> packet(prefix + 30), scratch;
+    RxFrame rx{};
+    packet[0] = 30;
+    packet[12] = IWX_RX_MPDU_RES_STATUS_CRC_OK | IWX_RX_MPDU_RES_STATUS_OVERRUN_OK;
+    packet[gen3 ? 36 : 28] = 0x42;
+    packet[gen3 ? 40 : 32] = 65;
+    packet[gen3 ? 41 : 33] = 47;
+    packet[gen3 ? 42 : 34] = 44;
+    packet[prefix] = 0xd0; // action management frame
+    packet[prefix + 24] = 127;
+    auto decode = [&] { return decode_rx_mpdu(packet.data(), packet.size(), gen3, false, scratch, rx); };
+    check(decode() && rx.data == packet.data() + prefix && rx.len == 30 && rx.data[24] == 127 &&
+          rx.dbm == -47 && rx.channel == 44 && rx.rate_n_flags == 0x42, "RX action frame and channel metadata");
+    packet[prefix] = 0x88; // QoS data has a 26-byte header
+    packet[3] = IWX_RX_MPDU_MFLG2_PAD;
+    packet[prefix + 26] = packet[prefix + 27] = 0xee;
+    packet[prefix + 28] = 0xaa;
+    packet[prefix + 29] = 0xbb;
+    check(decode() && rx.data == scratch.data() && rx.len == 28 &&
+          rx.data[26] == 0xaa && rx.data[27] == 0xbb, "RX strips only firmware padding");
+    packet[0] = 27;
+    check(!decode(), "RX rejects truncated padding");
+    packet[0] = 31;
+    check(!decode(), "RX rejects length past DMA buffer");
+    packet[0] = 30;
+    packet[12] = IWX_RX_MPDU_RES_STATUS_CRC_OK;
+    check(!decode(), "RX drops FIFO overrun");
+    packet[12] = IWX_RX_MPDU_RES_STATUS_OVERRUN_OK;
+    check(!decode(), "RX drops bad CRC");
+    packet.resize(prefix - 1);
+    check(!decode(), "RX rejects truncated descriptor");
+  }
+  uint8_t short_control[10]{0xb4}; // RTS requires 16 bytes, ACK requires 10
+  check(!hdrlen_80211(short_control, sizeof(short_control)), "RX rejects short RTS header");
+  {
+    constexpr size_t desc = sizeof(iwx_rx_mpdu_desc);
+    constexpr size_t frame_size = 45; // 24-byte action header, 16 fixed bytes, one version TLV
+    std::vector<uint8_t> packet(desc + frame_size + 4), scratch;
+    auto *frame = packet.data() + desc;
+    packet[0] = frame_size + 4;
+    packet[12] = IWX_RX_MPDU_RES_STATUS_CRC_OK | IWX_RX_MPDU_RES_STATUS_OVERRUN_OK;
+    frame[0] = 0xd0; frame[24] = 0x7f; frame[26] = 0x17; frame[27] = 0xf2; frame[28] = 8;
+    frame[40] = 21; frame[41] = 2; frame[43] = 0x31;
+    const uint32_t fcs = awdl::crc32_ieee(frame, frame_size);
+    std::memcpy(frame + frame_size, &fcs, sizeof(fcs));
+    RxFrame rx{};
+    const bool received = decode_rx_mpdu(packet.data(), packet.size(), true, false, scratch, rx);
+    const size_t length = received ? awdl::strip_valid_fcs(rx.data, rx.len) : 0;
+    const auto fit = awdl::awdl_tlv_fit(rx.data, length);
+    check(length == frame_size && awdl::is_awdl_action(rx.data, length) && fit.has_version && !fit.left,
+          "MA RX descriptor delivers exact AWDL action TLVs after FCS removal");
+  }
+  short_control[0] = 0xd4;
+  check(hdrlen_80211(short_control, sizeof(short_control)) == 10, "RX accepts ACK header");
+  // A firmware rejection at each stage must stop subsequent commands.
+  // Retry a rejected command with the link state actually acknowledged so far.
+  for (unsigned fail_at = 0; fail_at <= 4; ++fail_at) {
+    bool active = true;
+    std::vector<int> calls;
+    auto step = [&](int command) {
+      calls.push_back(command);
+      return calls.size() == fail_at ? EIO : 0;
+    };
+    auto link = [&](bool enable, uint32_t mask) {
+      if (enable && mask == (IWX_LINK_CONTEXT_MODIFY_ACTIVE | IWX_LINK_CONTEXT_MODIFY_RATES_INFO))
+        return step(4);
+      if (!enable && mask == IWX_LINK_CONTEXT_MODIFY_RATES_INFO) return step(3);
+      if (!enable && mask == IWX_LINK_CONTEXT_MODIFY_ACTIVE) return step(1);
+      return step(-1);
+    };
+    auto phy = [&] { return step(2); };
+    const std::vector<int> sequence{1,2,3,4};
+    const int err = iwx_change_mld_channel(active, link, phy);
+    check(calls == std::vector<int>(sequence.begin(), fail_at ? sequence.begin() + fail_at : sequence.end()) &&
+          err == (fail_at ? EIO : 0) && active == (fail_at <= 1),
+          "MLD retune records acknowledged link state");
+    if (fail_at) {
+      const size_t before = calls.size();
+      check(iwx_change_mld_channel(active, link, phy) == 0 && active &&
+            std::vector<int>(calls.begin() + before, calls.end()) ==
+                std::vector<int>(sequence.begin() + (fail_at > 1), sequence.end()),
+            "MLD retune retry respects inactive link");
+    }
+  }
+  // Capture the complete RX header and v2 assignment in its on-wire order.
+  std::vector<uint8_t> reply{12,0,0,0, IWX_SCD_QUEUE_CONFIG_CMD,IWX_DATA_PATH_GROUP,1,0,
+                             7,0, 0,0, 0x34,0x12, 0,0};
+  unsigned qid = 0, wp = 0;
+  check(decode_queue_assignment(reply, QueueConfigApi::V3, qid, wp) && qid == 7 && wp == 0x1234,
+        "SCD v3 accepts v2 response and full write pointer");
+  for (auto [offset, value] : std::vector<std::pair<size_t,uint8_t>>{
+           {0,11}, {4,IWX_REPLY_ERROR}, {5,IWX_CMD_FAILED_MSK}, {8,0}, {9,1}, {10,1}}) {
+    auto bad = reply;
+    bad[offset] = value;
+    check(!decode_queue_assignment(bad, QueueConfigApi::V3, qid, wp) && qid == 7 && wp == 0x1234,
+          "SCD refuses malformed or failed allocation");
+  }
+  reply[4] = IWX_SCD_QUEUE_CFG;
+  reply[5] = IWX_LONG_GROUP;
+  check(decode_queue_assignment(reply, QueueConfigApi::Legacy, qid, wp) &&
+        !decode_queue_assignment(reply, QueueConfigApi::V3, qid, wp), "legacy SCD reply group");
+  reply.pop_back();
+  check(!decode_queue_assignment(reply, QueueConfigApi::Legacy, qid, wp), "SCD refuses short DMA response");
+  check(iwx_command_failed({IWX_REPLY_ERROR, IWX_LEGACY_GROUP, 0, 0}) &&
+        iwx_command_failed({IWX_REPLY_ERROR, IWX_LONG_GROUP, 0, 0}) &&
+        iwx_command_failed({IWX_PHY_CONTEXT_CMD, IWX_CMD_FAILED_MSK, 0, 0}) &&
+        !iwx_command_failed({IWX_REPLY_ERROR, IWX_DATA_PATH_GROUP, 0, 0}),
+        "host command errors are scoped to the reply group");
+  Firmware unrecognized;
+  const auto scd = IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD);
+  check(ma_command_reply_matches(scd, {IWX_SCD_QUEUE_CONFIG_CMD,IWX_DATA_PATH_GROUP,1,0}) &&
+        !ma_command_reply_matches(scd, {IWX_SCD_QUEUE_CONFIG_CMD,IWX_LONG_GROUP,1,0}) &&
+        !ma_command_reply_matches(scd, {IWX_PHY_CONTEXT_CMD,IWX_DATA_PATH_GROUP,1,0}) &&
+        ma_command_reply_matches(IWX_PHY_CONTEXT_CMD, {IWX_PHY_CONTEXT_CMD,IWX_LONG_GROUP,1,0}) &&
+        ma_command_reply_matches(scd, {IWX_REPLY_ERROR,IWX_LEGACY_GROUP,1,0}),
+        "MA command slot refuses mismatched replies and accepts explicit rejection");
+  unrecognized.cmd_versions.push_back({IWX_SCD_QUEUE_CONFIG_CMD,IWX_DATA_PATH_GROUP,4,2});
+  check(queue_config_api(unrecognized) == QueueConfigApi::Unsupported, "unknown queue command refused");
+  unrecognized.cmd_versions.front().cmd_ver = 3;
+  unrecognized.cmd_versions.front().notif_ver = 1;
+  check(queue_config_api(unrecognized) == QueueConfigApi::Unsupported, "unknown queue response refused");
   static_assert(sizeof(iwx_rlc_config_cmd) == 32 && offsetof(iwx_rlc_config_cmd, rlc) == 4);
+  static_assert(offsetof(iwx_sta_cfg_cmd_v2, use_ldpc_x2_cw) == sizeof(iwx_sta_cfg_cmd_v1));
   static_assert(offsetof(iwx_phy_context_cmd, lmac_id) == 16 && offsetof(iwx_phy_context_cmd, rxchain_info) == 20);
   // Prefix fields and lengths from the firmware ABI, with an IMR tail for v6.
   iwx_alive_resp_v5 record{};
@@ -79,7 +242,10 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
     check(pnvm_reservations(sections, false) == std::vector<size_t>{3} &&
           stage_pnvm(sections[0], bytes, false, buffers, {}) && first[2] == 13, "legacy contiguous PNVM");
     buffers[1].size = 0;
-    check(!stage_pnvm(sections[0], bytes, true, buffers, table), "PNVM undersized reservation rejected");
+    first[0] = 55;
+    map[0] = 66;
+    check(!stage_pnvm(sections[0], bytes, true, buffers, table) && first[0] == 55 && map[0] == 66,
+          "failed PNVM staging preserves prior DMA data and address table");
   }
   check(parse_pnvm(bytes, 0x37, 0x10d, sections, error) && sections.empty(), "PNVM excludes other MAC");
   bytes.pop_back();
@@ -104,7 +270,7 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
     }
     bytes.assign(fw.pnvm, fw.pnvm + fw.pnvm_len);
     const bool hr = card.integrated;
-    check(fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE) == 7 &&
+    check(queue_config_api(fw) == QueueConfigApi::V3 && fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE) == 7 &&
           parse_pnvm(bytes, hr ? 0x46 : 0x47, hr ? 0x10a : 0x112, sections, error) &&
           !sections.empty() && sections.front().chunks.size() == 2 &&
           sections.front().size == (hr ? 1692u : 29956u), card.firmware.c_str());
@@ -113,9 +279,10 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
     const std::string path = std::string(dir) + "/iwlwifi-ma-b0-gf-a0-" + std::to_string(api) + ".ucode";
     if (!fw.load(path, error)) { check(false, error.c_str()); continue; }
     std::printf("     %s: %zu section records, IML %zu bytes\n", fw.version.c_str(), fw.regular.size(), fw.iml_len);
+    check(fw.has_ma_listener_api() == (api == 89), "MA listener checks the MAC, link, station, PHY and queue ABI");
     check(fw.version.rfind(std::to_string(api) + ".", 0) == 0 && fw.regular.size() == 60 && fw.iml_len &&
           fw.has_capa(kMldApi) && fw.has_capa(kFragmentedPnvm) && fw.has_capa(129) == (api == 89) &&
-          fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE) == 6 &&
+          queue_config_api(fw) == QueueConfigApi::V3 && fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE) == 6 &&
           fw.cmd_version(IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) == 4 &&
           fw.cmd_version(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD) == 2 &&
           fw.cmd_version(IWX_MAC_CONF_GROUP, 8) == 2 &&

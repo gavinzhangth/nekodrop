@@ -48,6 +48,7 @@ struct Firmware {
   /* IWX_FW_CMD_VER_UNKNOWN (99) when the firmware does not say. */
   uint8_t cmd_version(uint8_t group, uint8_t cmd) const;
   uint8_t notif_version(uint8_t group, uint8_t cmd) const;
+  bool has_ma_listener_api() const;
 private:
   bool parse_image(std::string &error);
 };

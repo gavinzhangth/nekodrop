@@ -23,11 +23,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <setupapi.h>
 #include <timeapi.h>
 
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cwchar>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -378,33 +380,80 @@ private:
 
 } // namespace
 
-int main(int argc, char **argv) {
-  // Technician-only probe for an already bound MA. Exit before starting any
-  // radio thread, allocating DMA, setting close operations or writing a CSR.
-  if (argc >= 2 && std::strcmp(argv[1], "--identify-mtl") == 0) {
-    if (argc != 2) return 2;
-    RegProxy proxy;
-    std::string error;
-    if (!proxy.open(error)) { std::fprintf(stderr, "%s\n", error.c_str()); return 1; }
-    if (proxy.vendor() != 0x8086 || !cards::is_meteor_lake(proxy.device())) {
-      std::fprintf(stderr, "The open proxy does not belong to an Intel MA device.\n");
-      return 1;
+// The kernel records a sample only when it owns the device in D0. Reading the
+// last sample through SetupAPI also works after Windows has rebound Intel.
+static int show_mtl_probe_record() {
+  HDEVINFO devices = SetupDiGetClassDevsW(nullptr, L"PCI", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+  if (devices == INVALID_HANDLE_VALUE) {
+    std::fprintf(stderr, "PCI enumeration failed (%lu)\n", GetLastError());
+    return 1;
+  }
+  bool found = false, complete = true;
+  SP_DEVINFO_DATA info{};
+  info.cbSize = sizeof(info);
+  for (DWORD i = 0; ; ++i) {
+    if (!SetupDiEnumDeviceInfo(devices, i, &info)) {
+      if (GetLastError() != ERROR_NO_MORE_ITEMS) complete = false;
+      break;
     }
-    const auto rev = proxy.read32(IWX_CSR_HW_REV);
-    const auto rf = proxy.read32(IWX_CSR_HW_RF_ID);
-    std::printf("PCI %04x:%04x subsystem device %04x CSR_HW_REV=0x%08x CSR_HW_RF_ID=0x%08x\n",
-                proxy.vendor(), proxy.device(), proxy.subsystem(), rev, rf);
-    if (!rev || !rf || rev == UINT32_MAX || rf == UINT32_MAX) return 1;
-    const auto card = cards::select(static_cast<uint16_t>(proxy.device()), rev, rf);
-    std::printf("MAC=0x%x step=0x%x RF=0x%x RF step=0x%x CDB=%u\n%s\n",
-                cards::mac_type(rev), rev & 15, cards::rf_type(rf), (rf >> 8) & 15,
-                static_cast<unsigned>(cards::rf_cdb(rf)), card.why.c_str());
-    return 0; /* the reads completed, including on an unsupported stepping */
+    wchar_t id[512];
+    if (!SetupDiGetDeviceInstanceIdW(devices, &info, id, ARRAYSIZE(id), nullptr)) {
+      complete = false;
+      continue;
+    }
+    constexpr wchar_t ma1[] = L"PCI\\VEN_8086&DEV_7E40&", ma2[] = L"PCI\\VEN_8086&DEV_2729&";
+    if (_wcsnicmp(id, ma1, ARRAYSIZE(ma1) - 1) && _wcsnicmp(id, ma2, ARRAYSIZE(ma2) - 1)) continue;
+    found = true;
+    HKEY key = SetupDiOpenDevRegKey(devices, &info, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_QUERY_VALUE);
+    wchar_t record[384]{};
+    DWORD size = sizeof(record);
+    LONG status = ERROR_INVALID_HANDLE;
+    if (key != INVALID_HANDLE_VALUE) {
+      status = RegGetValueW(key, nullptr, L"NekodropMtlProbeV1", RRF_RT_REG_SZ, nullptr, record, &size);
+      RegCloseKey(key);
+    }
+    std::wprintf(L"%ls\n", id);
+    if (status == ERROR_SUCCESS) std::wprintf(L"Last Windows D0 capture: %ls\n", record);
+    else {
+      std::wprintf(L"No readable Windows D0 capture (error %ld).\n", status);
+      complete = false;
+    }
+  }
+  SetupDiDestroyDeviceInfoList(devices);
+  if (!found) std::fprintf(stderr, "No present Intel MA device found.\n");
+  return found && complete ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+  if (argc >= 2 && std::strcmp(argv[1], "--decode-mtl") == 0) {
+    if (argc != 5 && argc != 7) {
+      std::fprintf(stderr, "--decode-mtl <pci-device> <CSR_HW_REV> <CSR_HW_RF_ID> [<CRF_ID> <WFPM_OTP_CFG1>] (hex)\n");
+      return 2;
+    }
+    unsigned words[5]{};
+    for (int i = 2; i < argc; ++i) {
+      const char *s = argv[i];
+      if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+      const size_t digits = std::strlen(s);
+      if (!digits || digits > 8 || std::strspn(s, "0123456789abcdefABCDEF") != digits) return 2;
+      words[i - 2] = static_cast<unsigned>(std::strtoul(s, nullptr, 16));
+    }
+    ma::CrfSnapshot otp{words[3], words[4]};
+    const auto v = ma::identify(words[0], words[1], words[2], argc == 7 ? &otp : nullptr);
+    std::printf("pci=%x CSR_HW_REV=0x%08x CSR_HW_RF_ID=0x%08x source=%s effectiveRF=0x%08x "
+                "mac=%x macStep=%x rf=%x rfStep=%x dash=%x flavor=%x cdb=%u jacket=%u "
+                "status=%s prefix=%s offlineApi=%u\n", words[0], words[1], words[2],
+                v.from_crf ? "crf" : "csr", v.effective_rf, v.mac, v.mac_step, v.rf, v.rf_step,
+                v.dash, v.flavor, unsigned(v.cdb), unsigned(v.jacket), v.status, v.prefix, v.offline_api);
+    return *v.prefix ? 0 : 1;
+  }
+  if (argc >= 2 && std::strcmp(argv[1], "--identify-mtl") == 0) {
+    return argc == 2 ? show_mtl_probe_record() : 2;
   }
   Options opt;
   if (!parse_options(argc, argv, opt)) {
     std::fprintf(stderr,
-                 "usage: %s --identify-mtl | <channel> [--width 20|40|80] [--country XX]\n"
+                 "usage: %s --identify-mtl | --decode-mtl <pci> <rev> <rf> [<crf> <wfpm>] | <channel> [--width 20|40|80] [--country XX]\n"
                  "          [--mac-type listener|ibss|sta] [--firmware DIR]\n"
                  "          [--data-rate 6|12|24|36|48|54|MCS0..MCS15] [--verbose]\n",
                  argv[0]);

@@ -91,6 +91,8 @@ void NekoAwdlDeliver(NEKO_DEVICE *dev) {
       if (used + need > cap) break;
       RtlCopyMemory(out + used, &x->Event, sizeof(NEKO_EVENT));
       RtlCopyMemory(out + used + sizeof(NEKO_EVENT), x->Data, x->Event.length);
+      const size_t payloadEnd = sizeof(NEKO_EVENT) + x->Event.length;
+      RtlZeroMemory(out + used + payloadEnd, need - payloadEnd);
       used += need;
       RemoveHeadList(&dev->AwdlEvents);
       dev->AwdlEventCount--;
@@ -128,10 +130,22 @@ void NekoAwdlRun(NEKO_DEVICE *dev, NEKO_JOB *job) {
     if (!dev->HwOpen) { st = STATUS_DEVICE_NOT_READY; break; }
     NekoScanAbort(dev);
     Flush(dev);
+    const UCHAR previousChannel = khal_channel();
+    const unsigned previousWidth = khal_width();
+    const bool previousPromiscuous = khal_promiscuous();
+    if (!khal_set_channel(a->channel, a->width ? a->width : (a->channel > 14 ? 80 : 20))) {
+      Detach(dev);
+      st = STATUS_DEVICE_NOT_READY;
+      break;
+    }
+    if (!khal_set_promiscuous(true) || !khal_set_listener_address(a->address)) {
+      Detach(dev);
+      if (!khal_set_promiscuous(previousPromiscuous)) NEKO_LOG("listener filter restore failed");
+      if (!khal_set_channel(previousChannel, previousWidth)) NEKO_LOG("listener channel restore failed");
+      st = STATUS_DEVICE_NOT_READY;
+      break;
+    }
     dev->HomeChannel = a->channel;
-    khal_set_channel(a->channel, a->width ? a->width : (a->channel > 14 ? 80 : 20));
-    khal_set_listener_address(a->address);
-    khal_set_promiscuous(true);
     khal_set_tx_status(OnTxStatus, dev);
     dev->AwdlAttached = TRUE;
     auto *o = static_cast<NEKO_INFO *>(out);
@@ -157,8 +171,8 @@ void NekoAwdlRun(NEKO_DEVICE *dev, NEKO_JOB *job) {
   }
   case IOCTL_NEKO_SET_CHANNEL:
     if (inLength < 2) { st = STATUS_INVALID_PARAMETER; break; }
-    dev->HomeChannel = b[0];
     if (!dev->Scanning && !khal_set_channel(b[0], b[1] ? b[1] : (b[0] > 14 ? 80 : 20))) st = STATUS_UNSUCCESSFUL;
+    else dev->HomeChannel = b[0];
     break;
   case IOCTL_NEKO_SET_ADDRESS:
     if (inLength < 6 || !khal_set_listener_address(b)) st = STATUS_INVALID_PARAMETER;

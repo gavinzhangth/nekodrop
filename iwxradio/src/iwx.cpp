@@ -20,6 +20,8 @@
 
 #include "iwxreg.h"
 #include "iwx_channel.h"
+#include "iwx_mpdu.h"
+#include "tx_queue.h"
 
 namespace {
 
@@ -58,21 +60,6 @@ std::string hex(uint32_t v) {
   char b[16];
   plat_snprintf(b, sizeof(b), "0x%08x", v);
   return b;
-}
-
-/* Header length of an 802.11 frame, as net80211's ieee80211_get_hdrlen. */
-size_t hdrlen_80211(const uint8_t *f, size_t len) {
-  if (len < 10) return 0;
-  const uint8_t type = f[0] & 0x0c;
-  if (type == 0x04) { /* control */
-    const uint8_t sub = f[0] & 0xf0;
-    return (sub == 0xc0 || sub == 0xd0) ? 10 : 16; /* CTS/ACK : RTS etc. */
-  }
-  size_t h = 24;
-  if ((f[1] & 0x03) == 0x03) h += 6;       /* four addresses */
-  if (type == 0x08 && (f[0] & 0x80)) h += 2; /* QoS data */
-  if ((f[1] & 0x80) && type == 0x08 && (f[0] & 0x80)) h += 4; /* +HTC */
-  return h <= len ? h : 0;
 }
 
 uint16_t offload_header(unsigned hdrlen) {
@@ -349,6 +336,7 @@ bool IwxDevice::alloc_rings(std::string &error) {
   const auto make_ring = [&](TxRing &ring, unsigned count, unsigned qid, size_t payload) {
     ring.count = count;
     ring.qid = qid;
+    ring.cur = ring.tail = ring.queued = 0;
     ring.desc = _dma.alloc(count * sizeof(iwx_tfh_tfd), bz() ? 4096 : 256);
     ring.bc_tbl = _dma.alloc(bc_tbl_size, bz() ? 4096 : 1024);
     bool ok = ring.desc && ring.bc_tbl;
@@ -387,7 +375,7 @@ bool IwxDevice::alloc_rings(std::string &error) {
     _log("aggregate: no DMA memory for its ring; sending without A-MPDU");
     _aggq = TxRing{};
   }
-  _cmd_slots.resize(cmd_count);
+  _cmd_slots.assign(cmd_count, CmdSlot{});
   _cmd_big.resize(cmd_count);
   for (auto &big : _cmd_big) {
     big = _dma.alloc_page();
@@ -994,7 +982,6 @@ bool IwxDevice::run_init_sequence(std::string &error) {
   /* Bz firmware only speaks the MLD command set, whatever capability word it
    * reports (the AX203's hr firmware is API 97 and carries it; BE200 the
    * same). */
-  _use_mld = bz();
   if (_use_mld) _log("firmware MLD API enabled (experimental)");
   iwx_init_extended_cfg_cmd init_cfg{};
   /* MLD firmware marks the PHY configuration (not NVM_ACCESS) before
@@ -1114,10 +1101,16 @@ bool IwxDevice::open(const Options &options, std::string &error) {
   std::string path = _opt.firmware_dir;
   if (!path.empty() && path.back() != '\\' && path.back() != '/') path += '\\';
   if (!_fw.load(path + _fw_name, error)) return false;
+  const bool ma = cards::is_meteor_lake(_proxy.device());
+  if (ma && !_fw.has_ma_listener_api()) {
+    error = "unsupported MA listener firmware command versions";
+    return false;
+  }
+  _use_mld = bz() || ma;
   _pnvm_sections.clear();
   _pnvm_raw.clear();
   if (gen3()) {
-    const bool required = cards::is_meteor_lake(_proxy.device());
+    const bool required = ma;
     if (_fw.pnvm && _fw.pnvm_len) {
       _pnvm_raw.assign(_fw.pnvm, _fw.pnvm + _fw.pnvm_len);
     } else if (!_card.pnvm.empty()) {
@@ -1238,6 +1231,7 @@ int IwxDevice::send_cmd(uint32_t id, const void *data, size_t len, bool want_res
   if (len > IWX_MAX_CMD_PAYLOAD_SIZE) return EINVAL;
 
   uint32_t code = id;
+  slot.command = id;
   slot.narrow = iwx_cmd_groupid(code) == 0;
   if (slot.narrow) code = IWX_WIDE_ID(IWX_LONG_GROUP, code);
 
@@ -1270,6 +1264,7 @@ int IwxDevice::send_cmd(uint32_t id, const void *data, size_t len, bool want_res
   }
   slot.pending = true;
   slot.want_resp = want_resp;
+  slot.failed = false;
   slot.resp.clear();
   ring.queued++;
   ring.cur = (ring.cur + 1) % wrap(); /* the pointer wraps at 256 (65536 on AX210), not at the ring */
@@ -1281,8 +1276,13 @@ int IwxDevice::send_cmd(uint32_t id, const void *data, size_t len, bool want_res
   _cmd_depth--;
   if (!answered) {
     _log("firmware command " + hex(id) + cmd_name(id) + " timed out");
-    slot.pending = false;
+    // Firmware may still own this descriptor. Its late reply releases the slot.
+    slot.want_resp = false;
     return _fw_error ? EIO : ETIMEDOUT;
+  }
+  if (slot.failed) {
+    _log("firmware rejected command " + hex(id) + cmd_name(id));
+    return EIO;
   }
   if (want_resp) {
     if (slot.resp.empty()) return EIO; /* failed, or the response was too long */
@@ -1438,13 +1438,18 @@ bool IwxDevice::answer_country_notice(std::string *got) {
 }
 
 bool IwxDevice::set_promiscuous(bool on) {
+  if (_fw_error) return false;
   if (on == _promisc) return true;
-  _promisc = on;
-  if (!_mac_added || bz()) return true; /* Bz never runs promiscuous */
+  if (!_mac_added || use_mld()) { _promisc = on; return true; } /* MLD listener uses explicit filters */
   if (!nic_lock()) return false;
-  const int err = use_mld() ? mld_mac_cmd(IWX_FW_CTXT_ACTION_MODIFY) : mac_ctxt_cmd(IWX_FW_CTXT_ACTION_MODIFY);
+  _promisc = on;
+  const int err = mac_ctxt_cmd(IWX_FW_CTXT_ACTION_MODIFY);
   nic_unlock();
-  if (err) _log("promiscuous change failed (" + std::to_string(err) + ")");
+  if (err) {
+    _promisc = !on;
+    if (err == ETIMEDOUT) _fw_error = true;
+    _log("promiscuous change failed (" + std::to_string(err) + ")");
+  }
   return err == 0;
 }
 
@@ -2238,14 +2243,17 @@ int IwxDevice::add_monitor_sta() {
  * MGMT TID 15. */
 int IwxDevice::enable_monitor_queue() {
   return enable_queue(_dataq, IWX_MONITOR_STA_ID,
-                      static_cast<uint8_t>(bz() ? IWX_MAX_TID_COUNT : IWX_MGMT_TID));
+                      static_cast<uint8_t>(queue_config_api(_fw) == QueueConfigApi::V3 ? IWX_MAX_TID_COUNT : IWX_MGMT_TID));
 }
 
 int IwxDevice::enable_queue(TxRing &ring, uint8_t sta_id, uint8_t tid) {
   std::vector<uint8_t> resp;
   int err;
-  if (use_mld() && cmd_version(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD) == 3) {
-    /* MLD / API 100: SCD_QUEUE_CONFIG_CMD v3 (0x05:0x17) replaces legacy
+  const auto api = queue_config_api(_fw);
+  if (api == QueueConfigApi::Unsupported) { _log("unsupported TX queue command/response version"); return EINVAL; }
+  if (api == QueueConfigApi::V3) {
+    if (sta_id >= 32) return EINVAL;
+    /* SCD_QUEUE_CONFIG_CMD v3 (0x05:0x17) replaces legacy
      * SCD_QUEUE_CFG; TX_QUEUE_CFG_ENABLE_QUEUE is not valid in v3 flags. */
     iwx_scd_queue_cfg_cmd cmd{};
     cmd.operation = htole32(IWX_SCD_QUEUE_ADD);
@@ -2267,14 +2275,19 @@ int IwxDevice::enable_queue(TxRing &ring, uint8_t sta_id, uint8_t tid) {
     err = send_cmd(IWX_SCD_QUEUE_CFG, &cmd, sizeof(cmd), true, &resp);
   }
   if (err) return err;
-  const auto *pkt = reinterpret_cast<const iwx_rx_packet *>(resp.data());
-  if ((pkt->hdr.group_id & IWX_CMD_FAILED_MSK) ||
-      iwx_rx_packet_payload_len(pkt) != sizeof(iwx_tx_queue_cfg_rsp))
+  unsigned qid, write_pointer;
+  if (!decode_queue_assignment(resp, api, qid, write_pointer)) {
+    _log("invalid TX queue assignment for station " + std::to_string(sta_id));
     return EIO;
-  const auto *r = reinterpret_cast<const iwx_tx_queue_cfg_rsp *>(pkt->data);
-  ring.qid = le16toh(r->queue_number);
+  }
+  if ((_queue_enabled && _dataq.qid == qid) || (_agg_queue_enabled && _aggq.qid == qid) ||
+      (_sta_queue_enabled && _staq.qid == qid) || (_sta_agg_queue_enabled && _sta_aggq.qid == qid)) {
+    _log("firmware reassigned active TX queue " + std::to_string(qid));
+    return EIO;
+  }
+  ring.qid = qid;
   /* The pointer as the firmware keeps it; the slot is it modulo the ring. */
-  ring.cur = le16toh(r->write_pointer) % wrap();
+  ring.cur = write_pointer % wrap();
   ring.tail = ring.cur & (ring.count - 1);
   ring.queued = 0;
   _log("transmit queue " + std::to_string(ring.qid) + " assigned for station " +
@@ -2283,9 +2296,9 @@ int IwxDevice::enable_queue(TxRing &ring, uint8_t sta_id, uint8_t tid) {
 }
 
 int IwxDevice::disable_queue(uint8_t sta_id, uint8_t tid) {
-  if (!use_mld()) return 0;
-  const uint8_t ver = cmd_version(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD);
-  if (ver == IWX_FW_CMD_VER_UNKNOWN || ver == 0) return 0;
+  const auto api = queue_config_api(_fw);
+  if (api == QueueConfigApi::Legacy) return 0;
+  if (api != QueueConfigApi::V3 || sta_id >= 32) return EINVAL;
   iwx_scd_queue_cfg_cmd cmd{};
   cmd.operation = htole32(IWX_SCD_QUEUE_REMOVE);
   cmd.u.remove.sta_mask = htole32(1u << sta_id);
@@ -2557,39 +2570,33 @@ bool IwxDevice::start_monitor(uint8_t channel, unsigned width_mhz, const uint8_t
 }
 
 bool IwxDevice::set_channel(uint8_t channel, unsigned width_mhz) {
-  if (!_phy_added) return false;
-  if (channel == _channel && width_mhz == _width) return true;
+  if (_fw_error || !_phy_added) return false;
+  if (channel == _channel && width_mhz == _width && (!use_mld() || _link_active)) return true;
   const uint8_t old_channel = _channel;
   const unsigned old_width = _width;
-  _channel = channel;
-  _width = width_mhz;
   /* Changing band under a live binding is what itlwm refuses (it asserts the
    * firmware on CDB parts); a modify within one band is safe. */
   if (_sta_shared_binding && channel != _sta.channel) {
     _log("channel change skipped while station shares binding on channel " + std::to_string(_sta.channel));
-    _channel = old_channel;
-    _width = old_width;
     return false;
   }
   if ((old_channel <= 14) != (channel <= 14)) {
     _log("channel change across bands is not supported live");
-    _channel = old_channel;
-    _width = old_width;
     return false;
   }
   if (!nic_lock()) return false;
+  _channel = channel;
+  _width = width_mhz;
   int err;
-  if (bz()) {
+  if (use_mld()) {
     /* MLD: the link holds the PHY, so a PHY modify under a live link fails
      * (138) and then takes the firmware down. Let the link go, move the PHY,
      * bind and activate again (Linux iwl_mld_change_chanctx). */
-    err = mld_link_modify(false, IWX_LINK_CONTEXT_MODIFY_ACTIVE);
-    if (!err) err = phy_ctxt_cmd(IWX_FW_CTXT_ACTION_MODIFY);
-    if (!err) err = mld_link_modify(false, IWX_LINK_CONTEXT_MODIFY_RATES_INFO);
-    if (!err) {
-      err = mld_link_modify(true, IWX_LINK_CONTEXT_MODIFY_ACTIVE | IWX_LINK_CONTEXT_MODIFY_RATES_INFO);
-      if (!err) _link_active = true;
-    }
+    err = iwx_change_mld_channel(_link_active,
+        [&](bool active, uint32_t mask) { return mld_link_modify(active, mask); },
+        [&] { return phy_ctxt_cmd(IWX_FW_CTXT_ACTION_MODIFY); });
+    // A timeout leaves link ownership uncertain until the next device start.
+    if (err == ETIMEDOUT) _fw_error = true;
   } else {
     err = phy_ctxt_cmd(IWX_FW_CTXT_ACTION_MODIFY);
   }
@@ -2605,6 +2612,7 @@ bool IwxDevice::set_channel(uint8_t channel, unsigned width_mhz) {
 }
 
 bool IwxDevice::set_address(const uint8_t address[6]) {
+  if (_fw_error) return false;
   if (std::memcmp(address, _address.data(), 6) == 0) return true;
   if (!_mac_added) {
     std::memcpy(_address.data(), address, 6);
@@ -2621,15 +2629,24 @@ bool IwxDevice::set_address(const uint8_t address[6]) {
       if (!err) _link_active = false;
     }
     if (!err) err = mld_mac_cmd(IWX_FW_CTXT_ACTION_MODIFY, address);
+    const bool macChanged = !err;
     if (!err && _link_added) err = mld_link_modify(false, 0, address);
     if (!err && reactivate) {
       err = mld_link_modify(true, IWX_LINK_CONTEXT_MODIFY_ACTIVE | IWX_LINK_CONTEXT_MODIFY_RATES_INFO, address);
       if (!err) _link_active = true;
     }
     if (!err) std::memcpy(_address.data(), address, 6);
+    // After an acknowledged deactivation a later rejection can leave the MAC
+    // and link with different addresses. Reinitialize before another attach.
+    if (err && (err == ETIMEDOUT || macChanged || (reactivate && !_link_active))) _fw_error = true;
   } else {
+    const auto previous = _address;
     std::memcpy(_address.data(), address, 6);
     err = mac_ctxt_cmd(IWX_FW_CTXT_ACTION_MODIFY);
+    if (err) {
+      _address = previous;
+      if (err == ETIMEDOUT) _fw_error = true;
+    }
   }
   nic_unlock();
   if (err) _log("address change failed (" + std::to_string(err) + ")");
@@ -2639,12 +2656,12 @@ bool IwxDevice::set_address(const uint8_t address[6]) {
 /* ---------------------------------------------------------------- transmit */
 
 int IwxDevice::transmit_slot(const uint8_t *frame, size_t len, const TxRate &rate, bool kick) {
-  if (!_queue_enabled || _fw_error) return -1;
+  if (!_queue_enabled || _fw_error || (use_mld() && !_link_active)) return -1;
   return transmit_on(_dataq, frame, len, rate, false, kick);
 }
 
 void IwxDevice::kick_data() {
-  if (!_queue_enabled || _fw_error) return;
+  if (!_queue_enabled || _fw_error || (use_mld() && !_link_active)) return;
   plat_fence();
   wr(IWX_HBUS_TARG_WRPTR, (_dataq.qid << 16) | _dataq.cur);
 }
@@ -2900,6 +2917,11 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
   const size_t plen = len - sizeof(pkt->len_n_flags) - sizeof(pkt->hdr);
   const uint8_t *payload = pkt->data;
 
+  if (qid == IWX_DQA_CMD_QUEUE && cards::is_meteor_lake(_proxy.device())) {
+    if (idx >= int(_cmd_slots.size()) || !_cmd_slots[idx].pending ||
+        !ma_command_reply_matches(_cmd_slots[idx].command, pkt->hdr)) return;
+  }
+
   /* Narrow commands were sent in the long group; answers may come back in
    * either. */
   if (iwx_cmd_groupid(code) == IWX_LONG_GROUP && qid == IWX_DQA_CMD_QUEUE &&
@@ -3030,7 +3052,8 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
   if (!(qid & 0x80) && qid == IWX_DQA_CMD_QUEUE && idx < int(_cmd_slots.size())) {
     CmdSlot &slot = _cmd_slots[idx];
     if (slot.pending) {
-      if (slot.want_resp && !(pkt->hdr.group_id & IWX_CMD_FAILED_MSK) && len <= IWX_CMD_RESP_MAX)
+      slot.failed = iwx_command_failed(pkt->hdr);
+      if (slot.want_resp && !slot.failed && len <= IWX_CMD_RESP_MAX)
         slot.resp.assign(raw, raw + len);
       slot.pending = false;
       if (_cmdq.queued) _cmdq.queued--;
@@ -3039,51 +3062,21 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
 }
 
 void IwxDevice::handle_mpdu(const uint8_t *payload, size_t len, bool rada) {
-  /* The AX210 family's descriptor is the whole union (v3); the 22000's ends after v1. */
-  const size_t desc_size = gen3() ? sizeof(iwx_rx_mpdu_desc) : IWX_RX_DESC_SIZE_V1;
-  if (len < desc_size) return;
-  const auto *desc = reinterpret_cast<const iwx_rx_mpdu_desc *>(payload);
-  if (!(le16toh(desc->status) & IWX_RX_MPDU_RES_STATUS_CRC_OK) ||
-      !(le16toh(desc->status) & IWX_RX_MPDU_RES_STATUS_OVERRUN_OK))
-    return;
-  size_t mpdu_len = le16toh(desc->mpdu_len);
-  if (mpdu_len < 10 || mpdu_len > len - desc_size) return;
-  const uint8_t *frame = payload + desc_size;
-
-  /* The firmware pads two bytes after the header of some frames. */
-  std::vector<uint8_t> &unpadded = _unpadded;
-  if (desc->mac_flags2 & IWX_RX_MPDU_MFLG2_PAD) {
-    const size_t h = hdrlen_80211(frame, mpdu_len);
-    if (!h || h + 2 > mpdu_len) return;
-    unpadded.assign(frame, frame + h);
-    unpadded.insert(unpadded.end(), frame + h + 2, frame + mpdu_len);
-    frame = unpadded.data();
-    mpdu_len -= 2;
-  }
-  /* A trailing FCS some firmware appends is removed once, in radio_main
-   * (awdl::strip_valid_fcs checks it against the frame's CRC). */
-  /* Energy is reported as a positive number of dB below zero; 0 = none. */
-  const uint8_t raw_a = gen3() ? desc->v3.energy_a : desc->v1.energy_a;
-  const uint8_t raw_b = gen3() ? desc->v3.energy_b : desc->v1.energy_b;
-  const int ea = raw_a ? -int(raw_a) : -256;
-  const int eb = raw_b ? -int(raw_b) : -256;
-  const int energy = std::max(ea, eb);
-  const uint8_t channel = gen3() ? desc->v3.channel : desc->v1.channel;
-  const uint32_t rnf = le32toh(gen3() ? desc->v3.rate_n_flags : desc->v1.rate_n_flags);
-  RxFrame f{frame, mpdu_len, static_cast<int8_t>(energy < -127 ? -127 : energy), channel, rnf,
-            le16toh(desc->status), rada};
+  RxFrame f{};
+  if (!decode_rx_mpdu(payload, len, gen3(), rada, _unpadded, f)) return;
   if (!bz()) {
     /* Non-Bz cards keep the direct v2.2.13 RX fast path without host reorder. */
     emit_rx(f);
     return;
   }
+  const auto *desc = reinterpret_cast<const iwx_rx_mpdu_desc *>(payload);
   const uint32_t reorder_data = le32toh(desc->reorder_data);
   const bool amsdu = (desc->mac_flags2 & IWX_RX_MPDU_MFLG2_AMSDU) != 0;
   const bool last = (desc->amsdu_info & IWX_RX_MPDU_AMSDU_LAST_SUBFRAME) != 0;
   if (_cmd_depth) {
     if (_deferred_rx.size() < 1024)
       _deferred_rx.push_back(
-          {std::vector<uint8_t>(frame, frame + mpdu_len), f, true, reorder_data, amsdu, last});
+          {std::vector<uint8_t>(f.data, f.data + f.len), f, true, reorder_data, amsdu, last});
     return;
   }
   rx_in(f, reorder_data, amsdu, last);

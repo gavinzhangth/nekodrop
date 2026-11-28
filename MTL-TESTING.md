@@ -27,7 +27,7 @@
 
 合成 ALIVE v4/v5/v6 测试验证 status、SKU 位置、UMAC 调试指针和错误长度。两个 MA 镜像均报告 ALIVE v6；真实通知尚未取得。设备路径记录实际版本、长度、status、SKU 及 PNVM 返回状态，固件拒绝与等待超时可以分别定位。
 
-`winawdl_radio.exe --identify-mtl` 是供**另行授权后**使用的诊断入口。它需要已合法绑定的 regproxy，确认物理 PCI ID 后只读取两个固定 CSR，直接退出。诊断退出码 0 仅表示读数成功；随后还要看候选选择结果。不要为了测试此命令运行安装脚本。当前正式 INF 不匹配 MA。若已有该机 Linux 启动日志，读取同一 PCI 设备的原始修订值和完整 loaded firmware 行是优先途径，也无需为采集旧日志重新启动。
+Windows 版 `winawdl_radio.exe --identify-mtl` 通过 SetupAPI 查找在线 MA 设备并显示其最后一次 Windows D0 探测记录。原厂驱动在线时可以执行。此次在 Dell 上正确返回物理设备和缺少记录（退出码 1）。只有单独批准的内核探测包才会产生新读数。退出码 0 表示已读到历史记录，是否有可用候选要看记录内的 status 和 offlineApi。
 
 ## PHY 接口
 
@@ -36,6 +36,39 @@
 ## 2026-11-27 个人 fork 集成
 
 在原移植分支合并 `4b8e81e`。WiFiCx 内核驱动、Intel 无线进程和服务重新编译。服务目录自测为 25 个配置、23 个 active，两个 MA ID 仍为 inactive。安装、报告、恢复和卸载四个脚本的 `-SelfTest` 通过。Intel 回归同时检查旧 API 68、Bz/Gl 和两份 MA 镜像。全部为离线结果。
+
+## 打包与发送队列回归
+
+原版 `051c038` 的独立检出已完成 `build-installer.ps1 -Offline`，产生 2.1.1 Windows x64 ZIP。构建时对 Realtek 源码使用 MSVC `/utf-8` 并指定本地 vcpkg 缓存和系统代理。此 ZIP 使用 PATH 上的 Python，省略 Apple ID 可选组件；没有运行安装程序。
+
+合并后重新执行当前 CI 的引擎测试，固定版和补丁版分别通过 84/84，另通过 IPv6 mDNS 7/7 和引擎功能 14/14。队列回归核验 12 份 API 68 镜像选择旧命令、MA 83/89 和 Bz/Gl 选择 SCD v3 与响应 v2。模拟固件拒绝、错误命令号、短包、保留队列号及超出发送头字段范围的队列号均被拒绝。无线进程和 WiFiCx 使用相同的响应校验代码。
+
+## 2026-11-28 MLD 监听与接收解析
+
+MA-89 的能力和命令表通过监听路径检查。83 的表缺少显式 LINK_CONFIG v2，保留为解析回归样本。主线的 MLD 监听可以复用，MA 仍使用 AX210 传输路径。STA_CONFIG 缺省版本依照 OpenBSD 和 Linux 使用 96 字节的 v1 布局。
+
+离线故障注入覆盖链路停用、PHY 更新、速率更新、链路激活四个步骤。每一步遭拒都会停止后续命令，重试从已确认的链路状态继续。另用手工构造的 48/64 字节 RX 描述符验证管理帧、QoS 填充、RSSI、频道与速率，并拒绝短包、坏 CRC 或 FIFO 溢出。无线进程自测全部通过，共享同一 HAL 的 WiFiCx 驱动重新编译通过。
+
+## 2026-11-28 原厂驱动下的硬件识别
+
+Windows PnP 报告物理 AX211 为 Started，硬件 ID 为 `8086:7E40 / SUBSYS_40908086 / REV_20`。当前主包是 Intel 24.70.0.3（`oem399.inf`）。其第 237 行将这个子系统精确匹配到 `Install_GEN_MAG_GfP2_211_AX_6G_2x2_WinT`。已绑定的驱动类注册项也使用该安装节。`netsh wlan show wirelesscapabilities` 报告 Windows 固件版本为 `95.63`。
+
+这些记录支持 Magnetar / GF P2 的判断。该版 `Netwtw14.sys` 同时包含 `lmac_Magnetar_a0_gf_a0_d0` 和 `lmac_Magnetar_b0_gf_a0_d0` 两个名称。包内名称、PCI REV_20 和 95.63 都不能唯一确定正在运行的变体。此前检查了 System 中保留的 860 条 Netwtw14 事件和 1,418 条 WLAN AutoConfig 事件，未取得有字段定义的 MAC 修订值或 RFID。B0 与非 CDB 仍需设备证据。
+
+OEM INF 的 Reg_Common_WPP_14 为 WifiDriverIHVSession 配置了 43 个 Enabled 条目。只读查询确认现有循环 ETL 已启用。用 Windows tracerpt 离线处理 .001 至 .004 四个已有文件，分别得到 106921、88162、16838、2651 行 CSV。在文本中查找具名 CSR、RFID、MAC stepping、完整 Magnetar 镜像选择等特征均为零命中。每份文件绝大多数行出现 Unknown 或 No Format Information。Intel 备份包中没有 TMF/PDB。本次没有启动或重配跟踪，临时解码文件已删除。现有证据不足以把私有二进制字段解释为本机 stepping。[Microsoft 软件跟踪工具](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/tools-for-software-tracing)
+
+## Windows 离线复现
+
+原厂包还通过 Ndi\\IHVExtensions 注册 IntelIHVRouter14.dll。离线查看此 DLL 的导出表只有 Dot11ExtIhvGetVersionInfo、Dot11ExtIhvInitService、Dot11ExtIhvInitVirtualStation 三个入口。Windows 提供 WlanIhvControl 传送厂商自定义缓冲区。未找到这个版本可查询 CSR 的公开命令号和字段布局，未向活动的驱动提交私有请求。[Microsoft WlanIhvControl](https://learn.microsoft.com/en-us/windows/win32/api/wlanapi/nf-wlanapi-wlanihvcontrol)
+
+| 入口 | 验证内容 |
+|---|---|
+| `scripts/build-radio.ps1 -TestMeteorLake` | 两个 PCI ID、所有已移植的 RF/CRF 类型、TC/Z、CDB、CSR 优先、无效输入拒绝，固件 API 68/83/89/97/100 回归。PNVM 尾段失败保留先前的 DMA 内容。错误命令应答不会释放 MA 队列槽。合成 Gen3 RX 描述符与带 FCS 的 AWDL action 帧经过接收路径后，版本 TLV 边界正确。 |
+| `build/iwxradio/winawdl_radio.exe --decode-mtl 7e40 440 10d000` | 合成 A0/GF 得到 iwlwifi-ma-a0-gf-a0。将 440 换成 441，得到 B0/GF 与离线 API 89。三至五个参数均是十六进制，程序不打开设备。 |
+| `scripts/build-kdriver.ps1` 与 `scripts/build-kdriver.ps1 -HardwareProbeOnly` | 普通 WiFiCx 与独立探测包均通过编译、链接、InfVerif /w 和 Inf2Cat。探测包的 SYS 仅依赖 ntoskrnl.exe 与 WDFLDR.SYS。CAT 状态为 NotSigned。 |
+| `scripts/mtl-hardware-probe.ps1` 与 `-SelfTest` | 默认读取 Windows 绑定记录，Dell 返回 Intel 24.70.0.3 / Netwtw14 / oem399.inf。模拟成功、绑定失败、读取失败、恢复失败与过期记录，均符合预期。未执行实机绑定或恢复。 |
+
+此次复跑补丁版 AirDrop 引擎 84 项、IPv6 mDNS 7 项及引擎功能 14 项，全部通过。无线端测试使用真实发布的固件文件与合成数据帧；射频收发、固件启动和真实 Apple 设备互通仍待实机。
 
 ## 逐级实机验收（待批准）
 

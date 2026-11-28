@@ -11,7 +11,7 @@
 
 ## 当前 Windows 路径
 
-2026-11-27 复核了上游 `main@4b8e81e1bcf78bc81b394f125e4a4e8f9df0f205`。该版本 `cards.h` 仍拒绝 MA，另有两条功能分支 localsend、mta-relay。新出现的 #81 跟踪同 PCI ID、同 REV_20 的 **AX201 / SUBSYS_00748086**；维护者确认预览版仍未支持。它不是本机的 AX211 / 40908086。当前主线已经有 Bz 的 MLD 与分片 PNVM（含嵌入式 TLV 74），未来合并应保留该能力并复用它的 MLD 生命周期；MA API 89 的外部 PNVM、Gen3 描述符和具体命令版本要单独核实。本分支仍以 051c038 为基线。 [上游跟踪](https://github.com/zheznanohana/nekodrop/issues/81) · [当前设备表](https://github.com/zheznanohana/nekodrop/blob/4b8e81e1bcf78bc81b394f125e4a4e8f9df0f205/iwxradio/src/cards.h#L83)
+2026-11-27 复核了上游 `main@4b8e81e1bcf78bc81b394f125e4a4e8f9df0f205`。该版本 `cards.h` 仍拒绝 MA，另有两条功能分支 localsend、mta-relay。新出现的 #81 跟踪同 PCI ID、同 REV_20 的 **AX201 / SUBSYS_00748086**；维护者确认预览版仍未支持。它不是本机的 AX211 / 40908086。当前主线已经有 Bz 的 MLD 与分片 PNVM（含嵌入式 TLV 74），开发分支已在合并提交 78f73e1 保留这些实现；MA API 89 的外部 PNVM、Gen3 描述符和具体命令版本要单独核实。移植提交从 051c038 开始，现已包含 4b8e81e 的主线历史。 [上游跟踪](https://github.com/zheznanohana/nekodrop/issues/81) · [当前设备表](https://github.com/zheznanohana/nekodrop/blob/4b8e81e1bcf78bc81b394f125e4a4e8f9df0f205/iwxradio/src/cards.h#L83)
 
 `installer/install.ps1` 的检测表、`CardCatalog.MatchActive` 和 `driver/regproxy/winawdl_regproxy.inf` 共同决定能否接管。现有 So AX211 经 `Supervisor`、`IwxBackend.BuildArgs` 启动无线进程，`IwxDevice::open → identify → Firmware::load → alloc_rings → start_hw → load_firmware → load_pnvm → run_init_sequence`。随后 `start_monitor` 建立监听 MAC、PHY、binding、站点和队列。`handle_mpdu` 与发送完成处理连接 `radio_main.cpp` 的设备循环。命名管道 `winawdl-radio` 对接 awdld；AWDL 同步、IPv6/mDNS、HTTPS 收发、BLE 唤醒、后台服务和资源管理器菜单可复用。 [无线入口](https://github.com/zheznanohana/nekodrop/blob/051c038/iwxradio/src/iwx.cpp#L930) · [服务和管道契约](docs/ADDING-A-CARD.md)
 
@@ -34,6 +34,14 @@
 [Linux 的固件命名](https://github.com/torvalds/linux/blob/8d7fe9885c62fc9a95bf55d9db244d9672a8aadc/drivers/net/wireless/intel/iwlwifi/iwl-drv.c#L187) · [官方固件清单](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/a1ebb5ad7eae3caca60b8b3db5792cf43339ba58/intel/iwlwifi) · [Linux PNVM 传输](https://github.com/torvalds/linux/blob/8d7fe9885c62fc9a95bf55d9db244d9672a8aadc/drivers/net/wireless/intel/iwlwifi/pcie/ctxt-info-v2.c#L482) · [工程样品报告](https://github.com/ZH40s05/iwlwifi-a0-linux/tree/f8afeb4fe71f5118c845697bef7ef5892e5551fc)
 
 ## 方案、许可证及边界
+
+### Windows 变体判定
+
+两个 PCI ID 都选 MA 传输族。共享解码器从 BAR0 的 0x028 取 MAC type 和完整四位 stepping，从 0x09c 取 RF type、step、dash、flavor、CDB 和 jacket。JF/HR 固定使用 b0，GF 固定使用 a0，FM/WH/PE 使用实际 RF step。TC 编码映射到 a，Z 编码映射到 z，CDB 在 RF 名后加 4。命名成功后再查本项目已离线验证的配置。目前 B0/GF 非 CDB 对应 API 89 和同前缀 PNVM。A0/GF 和 B0/GF4 各产生自己的前缀，等待对应配置和镜像验证。[PCI 表](https://github.com/torvalds/linux/blob/8d7fe9885c62fc9a95bf55d9db244d9672a8aadc/drivers/net/wireless/intel/iwlwifi/pcie/drv.c#L501) · [命名函数](https://github.com/torvalds/linux/blob/8d7fe9885c62fc9a95bf55d9db244d9672a8aadc/drivers/net/wireless/intel/iwlwifi/iwl-drv.c#L173) · [共享实现](iwxradio/src/ma_variant.h)
+
+空 OTP 的回退分两步。已取得同一设备、同一次采样的 CRF 和 WFPM 时，解码器采用上游 map_crf_id 的类型表、CRF step、slave 位和 WFPM CDB 位重新生成 RFID。上游取得这两个值还要激活 NIC、取得 NIC access 并写 WFPM_CTRL_REG 切换所有权。Windows 的只读 D0 模式在 RF type 为零时返回 needs-crf 并交回原厂驱动。后续若遇到这种设备，需要单独评估带写入的采集步骤。可以在 Windows 用 --decode-mtl 离线重放已有值。[上游取数和映射](https://github.com/torvalds/linux/blob/8d7fe9885c62fc9a95bf55d9db244d9672a8aadc/drivers/net/wireless/intel/iwlwifi/pcie/trans.c#L3996)
+
+Hardware Probe Only 是同一 kdriver 工程的独立 KMDF 构建。PnP 分配资源后核对 BAR0 的总线地址及翻译资源范围，只映射前 160 字节为只读；进入 D0 后再核验 PCI 身份与 Memory Space Enable，读取两个固定 CSR。结果带实例、系统时间、原始值、解码字段和固件前缀，写入设备硬件键。该配置独立链接，安装包只匹配首台测试机的子系统。普通 WiFiCx 构建在映射 BAR 和创建 DMA 前拒绝 MA。第一阶段没有无线接口可供 Windows 维持 Wi-Fi 连接。[诊断入口](kdriver/probe/driver.cpp) · [WDF 设备硬件键](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfdevice/nf-wdfdevice-wdfdeviceopenregistrykey)
 
 优先延伸 iwxradio。用 OpenBSD 核对 MA 的命令结构与顺序、Linux 核对硬件识别及 PNVM，再复用上游 BE200 分支中确实同版本的 MLD 层。这个范围能保留管道和应用。整体引入 Linux mac80211/PCI/电源/中断栈需要补 Windows 平台接口，维护成本高。直接使用 Intel 原厂驱动目前没有已证实能提供所需监听、发送和逐时隙换信道的 Windows 公共接口。现有资料支持继续移植 B0，不能证明此 Dell 上的射频、ACK、签名或 DMA 条件一定满足。
 

@@ -234,7 +234,8 @@ private:
     unsigned count = 0, qid = 0, cur = 0, tail = 0, queued = 0;
   };
   struct CmdSlot {
-    bool pending = false, want_resp = false, narrow = false;
+    uint32_t command = 0;
+    bool pending = false, want_resp = false, narrow = false, failed = false;
     std::vector<uint8_t> resp;
   };
 
