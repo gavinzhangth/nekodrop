@@ -12,6 +12,13 @@ $repo = Split-Path $PSScriptRoot -Parent
 $hardware = 'PCI\VEN_8086&DEV_7E40&SUBSYS_40908086&REV_20'
 $enumPath = 'HKLM:\SYSTEM\CurrentControlSet\Enum'
 
+function Get-OnlyPresentInstance([object[]]$devices = @(Get-PnpDevice -PresentOnly)) {
+  # PnP already returns the complete HardwareID multi-string for each present
+  # device. Match the same ID across all devices as UpdateDriverForPlugAndPlayDevices.
+  $matchesHere = @($devices | Where-Object { $_.HardwareID -contains $hardware })
+  if ($matchesHere.Count -ne 1) { throw "Expected one present device matching $hardware, found $($matchesHere.Count)" }
+  $matchesHere[0]
+}
 function Invoke-CaptureTransaction($bind, $read, $restore) {
   try {
     & $bind
@@ -28,6 +35,18 @@ function Test-FreshReport([string]$text, [long]$start) {
   return [long]::TryParse($Matches[1], [ref]$time) -and $time -ge $start -and $time -le [DateTime]::UtcNow.ToFileTimeUtc()
 }
 if ($SelfTest) {
+  $target = [pscustomobject]@{InstanceId='target'; HardwareID=@('another-id',$hardware)}
+  $other = [pscustomobject]@{InstanceId='other'; HardwareID=@($hardware.Replace('REV_20','REV_21'))}
+  if ((Get-OnlyPresentInstance @($other,$target)).InstanceId -ne 'target') { throw 'hardware ID list match failed' }
+  foreach ($count in 0,2) {
+    $devices = @($other) + (@($target) * $count)
+    $rejected = $false
+    try { $null = Get-OnlyPresentInstance $devices } catch {
+      if ($_.Exception.Message -notlike "*found $count") { throw }
+      $rejected = $true
+    }
+    if (!$rejected) { throw "Accepted $count matching devices" }
+  }
   foreach ($failure in 'none','bind','read','restore') {
     $steps = [Collections.Generic.List[string]]::new()
     $caught = $null
@@ -44,7 +63,7 @@ if ($SelfTest) {
   if (!(Test-FreshReport $sample 41) -or (Test-FreshReport $sample 43) -or
       (Test-FreshReport ($sample.Replace('7e40','2729')) 41) -or
       (Test-FreshReport ($sample.Replace('source=csr','')) 41)) { throw 'capture identity/freshness regression' }
-  'Probe transaction and report checks passed (simulated)'
+  'Probe device selection, transaction and report checks passed (simulated)'
   return
 }
 
@@ -69,15 +88,6 @@ if (!$CaptureAndRestore) {
   return
 }
 
-function Get-OnlyPresentInstance {
-  # UpdateDriverForPlugAndPlayDevices matches every device that publishes the ID.
-  # Verify the actual hardware-ID lists, including IDs below the first entry.
-  $devices = @(Get-PnpDevice -PresentOnly)
-  $properties = Get-PnpDeviceProperty -InstanceId $devices.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds'
-  $matchesHere = @($properties | Where-Object { $_.Data -contains $hardware })
-  if ($matchesHere.Count -ne 1) { throw "Expected one present device matching $hardware" }
-  Get-PnpDevice -InstanceId $matchesHere[0].InstanceId
-}
 function Get-PublishedProbe {
   # Compare exact package bytes. Never delete a package based on its name or provider alone.
   foreach ($inf in (Get-ChildItem "$env:windir\INF" -Filter 'oem*.inf' -File | Where-Object Length -eq $probeLength)) {

@@ -70,7 +70,20 @@ OEM INF 的 Reg_Common_WPP_14 为 WifiDriverIHVSession 配置了 43 个 Enabled 
 
 此次复跑补丁版 AirDrop 引擎 84 项、IPv6 mDNS 7 项及引擎功能 14 项，全部通过。无线端测试使用真实发布的固件文件与合成数据帧；射频收发、固件启动和真实 Apple 设备互通仍待实机。
 
-## 逐级实机验收（待批准）
+## Windows 实机验收
+
+### 2026-11-29 Dell XPS 14 9440 绑定前验证
+
+在开发分支 `a80bf8c` 上复验，并修正现场发现的设备枚举问题。原脚本向 Get-PnpDeviceProperty 一次传入所有在线实例，Windows 返回通用错误。改为直接检查 Get-PnpDevice -PresentOnly 返回的 HardwareID 多字符串。它与独立 CIM 查询均枚举到 446 个在线设备，仅一个实例匹配目标硬件 ID。实际运行修正后的选择函数得到 Intel AX211、PnP OK、Netwtw14、oem399.inf、24.70.0.3。WLAN 报告 connected。模拟用例覆盖目标 ID 位于列表第二项、零匹配和多重匹配。
+
+| 项目 | 实测结果 |
+|---|---|
+| 恢复文件 | 对本机三个活动 INF、备份和 DriverStore 逐个核对。oem399.inf 的 13 个文件及 oem400.inf、oem402.inf 各 2 个文件均与 SHA-256 清单一致。|
+| 内核签名 | Secure Boot 状态值为 1。同一套 SignTool /kp /c 对 Intel 备份中的 INF 与 Netwtw14.sys 均返回 0；对本地探测包的 INF 与 SYS 均返回 1，报告 No signature found。工作区只找到这一份探测 CAT，Authenticode 状态为 NotSigned。探测 INF 通过 InfVerif /w。 |
+| 离线回归 | build-radio.ps1 -TestMeteorLake 输出 352 项 ok 和 all passed。PowerShell 探测事务模拟自测通过。单独回放合成 A0/GF、B0/GF、B0/GF4、空 OTP 和全一读数，只有 B0/GF 得到 API 89 离线候选。 |
+| 实机采集 | --identify-mtl 找到在线物理网卡，系统中尚无 D0 采集记录。验证在签名检查处停止。未绑定探测驱动，未读取物理 CSR，未执行真实还卡。待取得对应的受信任签名探测包，再按恢复方案进行首次实机采集。 |
+
+### 后续实机验收顺序
 
 1. 先核对离线恢复文件及包身份。只读确认原始 CSR_HW_REV、CSR_HW_RF_ID、PCI/subsystem，记录值与候选镜像。A0、未知组合或全一读数在此停止。
 2. 单独批准上电/DMA 阶段，记录 IML、段数、环参数、ALIVE 版本/长度/status、SKU 匹配、PNVM 完成和超时；每次失败都验证还卡。在获得有效 SKU 之前不选 PNVM 块。
