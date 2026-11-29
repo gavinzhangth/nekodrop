@@ -6,10 +6,10 @@
 #include <initguid.h>
 #include <wdmguid.h>
 #include <ntstrsafe.h>
-#include "ma_variant.h"
+#include "ma_probe_record.h"
 
 namespace {
-constexpr ULONG kHwRev = 0x28, kHwRfId = 0x9c, kSpan = kHwRfId + sizeof(ULONG);
+constexpr ULONG kSpan = ma::probe_span;
 struct Probe {
   PUCHAR csr;
   USHORT device, subvendor, subsystem;
@@ -69,19 +69,13 @@ NTSTATUS Capture(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
   if (!(pci.Command & PCI_ENABLE_MEMORY_SPACE) || pci.DeviceID != p->device ||
       pci.u.type0.SubSystemID != p->subsystem || pci.u.type0.SubVendorID != p->subvendor)
     return STATUS_DEVICE_NOT_READY;
-  const ULONG rev = READ_REGISTER_ULONG(reinterpret_cast<PULONG>(p->csr + kHwRev));
-  const ULONG rf = READ_REGISTER_ULONG(reinterpret_cast<PULONG>(p->csr + kHwRfId));
-  const auto v = ma::identify(p->device, rev, rf);
+  const ULONG rev = READ_REGISTER_ULONG(reinterpret_cast<PULONG>(p->csr + ma::csr_hw_rev));
+  const ULONG rf = READ_REGISTER_ULONG(reinterpret_cast<PULONG>(p->csr + ma::csr_hw_rf_id));
   LARGE_INTEGER timestamp;
   KeQuerySystemTimePrecise(&timestamp);
   WCHAR buffer[384];
-  status = RtlStringCchPrintfW(buffer, RTL_NUMBER_OF(buffer),
-      L"v=1 time=%I64d pci=8086:%04x subsys=%04x%04x pciRev=%02x "
-      L"CSR_HW_REV=0x%08lx CSR_HW_RF_ID=0x%08lx mac=%x macStep=%x "
-      L"rf=%x rfStep=%x dash=%x flavor=%x cdb=%u jacket=%u source=csr status=%S prefix=%S offlineApi=%u",
-      timestamp.QuadPart, p->device, p->subsystem, p->subvendor, p->pci_revision, rev, rf,
-      v.mac, v.mac_step, v.rf, v.rf_step, v.dash, v.flavor, unsigned(v.cdb), unsigned(v.jacket),
-      v.status, v.prefix, v.offline_api);
+  status = ma::format_record(RtlStringCchPrintfW, buffer, timestamp.QuadPart, p->device,
+                             p->subsystem, p->subvendor, p->pci_revision, rev, rf);
   if (!NT_SUCCESS(status)) return status;
   WDFKEY key;
   status = WdfDeviceOpenRegistryKey(device, PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key);

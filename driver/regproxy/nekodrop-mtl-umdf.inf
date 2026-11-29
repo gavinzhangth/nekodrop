@@ -1,0 +1,44 @@
+; SPDX-License-Identifier: MIT
+; Diagnostic package for the initial Windows 11 test machine.
+[Version]
+Signature="$Windows NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+CatalogFile=nekodrop-mtl-umdf.cat
+DriverVer=11/17/2026,0.1.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Models,NTamd64.10.0...22000
+[Models.NTamd64.10.0...22000]
+%Device%=Probe,PCI\VEN_8086&DEV_7E40&SUBSYS_40908086&REV_20
+[DestinationDirs]
+Probe_Copy=13
+[SourceDisksNames]
+1=%Device%
+[SourceDisksFiles]
+nekodrop-mtl-umdf.dll=1
+[Probe.NT]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT
+CopyFiles=Probe_Copy
+[Probe_Copy]
+nekodrop-mtl-umdf.dll
+[Probe.NT.HW]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.HW
+[Probe.NT.Services]
+Include=WUDFRD.inf
+Needs=WUDFRD.NT.Services
+[Probe.NT.Wdf]
+UmdfService=nekodrop-mtl-umdf,Probe_Umdf
+UmdfServiceOrder=nekodrop-mtl-umdf
+UmdfDirectHardwareAccess=AllowDirectHardwareAccess
+UmdfRegisterAccessMode=RegisterAccessUsingSystemCall
+[Probe_Umdf]
+UmdfLibraryVersion=2.31.0
+ServiceBinary=%13%\nekodrop-mtl-umdf.dll
+[Strings]
+Provider="nekodrop project"
+Device="nekodrop Meteor Lake identity probe (UMDF)"

@@ -1,16 +1,27 @@
 # Read-only by default. The separate capture switch is for an approved local
-# console session with an OS-accepted, kernel-signed package and Intel backup.
+# console session with a trusted diagnostic package and Intel backup.
 [CmdletBinding(DefaultParameterSetName='Inventory')]
 param(
   [Parameter(Mandatory,ParameterSetName='Capture')][switch]$CaptureAndRestore,
   [Parameter(Mandatory,ParameterSetName='Capture')][string]$IntelBackupInf,
   [Parameter(ParameterSetName='Capture')][string]$ProbePackage,
+  [Parameter(ParameterSetName='Capture')][ValidateSet('UMDF','KMDF')][string]$Transport = 'KMDF',
   [Parameter(Mandatory,ParameterSetName='Test')][switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $hardware = 'PCI\VEN_8086&DEV_7E40&SUBSYS_40908086&REV_20'
 $enumPath = 'HKLM:\SYSTEM\CurrentControlSet\Enum'
+$umdfRecordKey = '{218b4f26-2d50-4dca-ab6c-e47faa77a604} 2'
+
+function Get-ProbePackageInfo([string]$kind) {
+  if ($kind -eq 'UMDF') {
+    return @{ Name='nekodrop-mtl-umdf'; Source='driver\regproxy'; Build='build\mtl-umdf-probe\package'
+      Binary='dll'; Policy='/pa'; Service='WUDFRd' }
+  }
+  return @{ Name='nekodrop-mtl-probe'; Source='kdriver\probe'; Build='build\kdriver-probe\package'
+    Binary='sys'; Policy='/kp'; Service='nekodrop-mtl-probe' }
+}
 
 function Get-OnlyPresentInstance([object[]]$devices = @(Get-PnpDevice -PresentOnly)) {
   # PnP already returns the complete HardwareID multi-string for each present
@@ -35,6 +46,16 @@ function Test-FreshReport([string]$text, [long]$start) {
   return [long]::TryParse($Matches[1], [ref]$time) -and $time -ge $start -and $time -le [DateTime]::UtcNow.ToFileTimeUtc()
 }
 if ($SelfTest) {
+  foreach ($kind in 'UMDF','KMDF') {
+    $info = Get-ProbePackageInfo $kind
+    $src = Join-Path (Join-Path $repo $info.Source) ($info.Name + '.inf')
+    $inf = Get-Content -Raw -LiteralPath $src
+    if (!$inf.Contains($info.Name + '.' + $info.Binary) -or !$inf.Contains($info.Name + '.cat')) {
+      throw "$kind diagnostic package metadata mismatch"
+    }
+    if ($kind -eq 'UMDF' -and (!$inf.Contains($hardware) -or $info.Policy -ne '/pa')) { throw 'UMDF preflight mismatch' }
+    if ($kind -eq 'KMDF' -and $info.Policy -ne '/kp') { throw 'KMDF preflight mismatch' }
+  }
   $target = [pscustomobject]@{InstanceId='target'; HardwareID=@('another-id',$hardware)}
   $other = [pscustomobject]@{InstanceId='other'; HardwareID=@($hardware.Replace('REV_20','REV_21'))}
   if ((Get-OnlyPresentInstance @($other,$target)).InstanceId -ne 'target') { throw 'hardware ID list match failed' }
@@ -60,7 +81,10 @@ if ($SelfTest) {
         ($failure -eq 'none' -and $caught)) { throw "transaction regression: $failure" }
   }
   $sample = 'v=1 time=42 pci=8086:7e40 subsys=40908086 pciRev=20 CSR_HW_REV=0x00000441 CSR_HW_RF_ID=0x0010d000 mac=44 macStep=1 rf=10d rfStep=0 dash=0 flavor=0 cdb=0 jacket=0 source=csr status=offline-candidate prefix=iwlwifi-ma-b0-gf-a0 offlineApi=89'
-  if (!(Test-FreshReport $sample 41) -or (Test-FreshReport $sample 43) -or
+  $unknown = $sample.Replace('status=offline-candidate prefix=iwlwifi-ma-b0-gf-a0 offlineApi=89',
+                            'status=needs-crf prefix= offlineApi=0').Replace('0010d000','00000000').Replace('rf=10d','rf=0')
+  if (!(Test-FreshReport $sample 41) -or !(Test-FreshReport $unknown 41) -or (Test-FreshReport $sample 43) -or
+      (Test-FreshReport ($sample.Replace('time=42','time=9223372036854775807')) 41) -or
       (Test-FreshReport ($sample.Replace('7e40','2729')) 41) -or
       (Test-FreshReport ($sample.Replace('source=csr','')) 41)) { throw 'capture identity/freshness regression' }
   'Probe device selection, transaction and report checks passed (simulated)'
@@ -73,7 +97,12 @@ function Get-Binding([string]$instance) {
   [pscustomobject]@{ InstanceId=$instance; Provider=$class.ProviderName; Version=$class.DriverVersion
     Inf=$class.InfPath; Section=$class.InfSection; Service=$key.Service }
 }
-function Get-ProbeRecord([string]$instance) {
+function Get-ProbeRecord([string]$instance, [string]$kind) {
+  if ($kind -eq 'UMDF') {
+    $prop = Get-PnpDeviceProperty -InstanceId $instance -KeyName $umdfRecordKey -ErrorAction SilentlyContinue
+    if ($prop.Type -eq 'String') { return $prop.Data }
+    return
+  }
   $parameters = Get-Item -LiteralPath "$enumPath\$instance\Device Parameters" -ErrorAction SilentlyContinue
   if ($parameters) { $parameters.GetValue('NekodropMtlProbeV1', $null) }
 }
@@ -82,7 +111,8 @@ if (!$CaptureAndRestore) {
     foreach ($key in (Get-ChildItem -LiteralPath $model.PSPath)) {
       $id = "PCI\$($model.PSChildName)\$($key.PSChildName)"
       Get-Binding $id
-      Get-ProbeRecord $id
+      Get-ProbeRecord $id 'UMDF'
+      Get-ProbeRecord $id 'KMDF'
     }
   }
   return
@@ -109,9 +139,9 @@ function Test-OriginalBinding {
       $now.Service -eq $baseline.Service -and (Get-PnpDevice -InstanceId $id).Status -eq 'OK')
   } catch { return $false }
 }
-function Confirm-PackageMember($catalog, $file) {
-  & $toolset.SignTool verify /q /kp /c $catalog $file
-  if ($LASTEXITCODE) { throw "Kernel-policy catalog verification failed for $file" }
+function Confirm-PackageMember($catalog, $file, $policy) {
+  & $toolset.SignTool verify /q $policy /c $catalog $file
+  if ($LASTEXITCODE) { throw "Catalog verification ($policy) failed for $file" }
 }
 
 if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -126,17 +156,21 @@ $original = (Get-Item -LiteralPath $IntelBackupInf).FullName
 if ((Get-FileHash -LiteralPath $original).Hash -ne (Get-FileHash -LiteralPath "$env:windir\INF\$($baseline.Inf)").Hash) {
   throw 'Backup INF differs from the active published Intel INF'
 }
-if (!$ProbePackage) { $ProbePackage = Join-Path $repo 'build\kdriver-probe\package' }
-$probeInf = (Get-Item -LiteralPath (Join-Path $ProbePackage 'nekodrop-mtl-probe.inf')).FullName
+$info = Get-ProbePackageInfo $Transport
+if (!$ProbePackage) { $ProbePackage = Join-Path $repo $info.Build }
+$infName = $info.Name + '.inf'
+$probeInf = (Get-Item -LiteralPath (Join-Path $ProbePackage $infName)).FullName
 $probeHash = (Get-FileHash -LiteralPath $probeInf).Hash
 $probeLength = (Get-Item -LiteralPath $probeInf).Length
-if ($probeHash -ne (Get-FileHash -LiteralPath "$repo\kdriver\probe\nekodrop-mtl-probe.inf").Hash) { throw 'Unexpected diagnostic INF' }
+$sourceInf = Join-Path (Join-Path $repo $info.Source) $infName
+if ($probeHash -ne (Get-FileHash -LiteralPath $sourceInf).Hash) { throw 'Unexpected diagnostic INF' }
 if (@(Get-PublishedProbe).Count) { throw 'Diagnostic package already staged. Review its ownership before capture.' }
 . "$PSScriptRoot\toolchain.ps1"
 $toolset = Initialize-Toolchain
 $pkg = Split-Path $probeInf
-Confirm-PackageMember "$pkg\nekodrop-mtl-probe.cat" $probeInf
-Confirm-PackageMember "$pkg\nekodrop-mtl-probe.cat" "$pkg\nekodrop-mtl-probe.sys"
+$catalog = Join-Path $pkg ($info.Name + '.cat')
+Confirm-PackageMember $catalog $probeInf $info.Policy
+Confirm-PackageMember $catalog (Join-Path $pkg ($info.Name + '.' + $info.Binary)) $info.Policy
 # Export the currently bound package with Windows, independent of the supplied
 # backup. Restore from this complete distribution directory.
 $session = Join-Path $repo ("build\mtl-recovery\probe-" + [guid]::NewGuid())
@@ -164,8 +198,12 @@ if (!(Test-OriginalBinding)) { throw 'Intel binding changed during preflight' }
 $start = [DateTime]::UtcNow.ToFileTimeUtc()
 $capture = Invoke-CaptureTransaction { Set-Binding $probeInf } {
   for ($i = 0; $i -lt 30; $i++) {
-    $report = Get-ProbeRecord $id
+    $report = Get-ProbeRecord $id $Transport
     if (Test-FreshReport $report $start) {
+      $bound = Get-Binding $id
+      if ($bound.Service -ne $info.Service -or $bound.Inf -notin @(Get-PublishedProbe)) {
+        throw 'Fresh sample found but the expected diagnostic package is not bound'
+      }
       $report | Set-Content -LiteralPath "$session\capture.txt" -Encoding UTF8
       return $report
     }
@@ -183,7 +221,7 @@ $capture = Invoke-CaptureTransaction { Set-Binding $probeInf } {
   }
 }
 Write-Output $capture
-if ($capture -notmatch ' status=offline-candidate ') { throw 'Intel restored. Silicon has no tested firmware profile.' }
+if ($capture -notmatch ' status=offline-candidate ') { throw 'Intel restored. The capture did not select an offline firmware candidate.' }
 }
 $mutex = [Threading.Mutex]::new($false, 'Global\NekodropMtlProbeCapture')
 try {

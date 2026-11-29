@@ -83,6 +83,13 @@ OEM INF 的 Reg_Common_WPP_14 为 WifiDriverIHVSession 配置了 43 个 Enabled 
 | 离线回归 | build-radio.ps1 -TestMeteorLake 输出 352 项 ok 和 all passed。PowerShell 探测事务模拟自测通过。单独回放合成 A0/GF、B0/GF、B0/GF4、空 OTP 和全一读数，只有 B0/GF 得到 API 89 离线候选。 |
 | 实机采集 | --identify-mtl 找到在线物理网卡，系统中尚无 D0 采集记录。验证在签名检查处停止。未绑定探测驱动，未读取物理 CSR，未执行真实还卡。待取得对应的受信任签名探测包，再按恢复方案进行首次实机采集。 |
 
+## 2026-11-29 UMDF 诊断构建验收
+
+- 使用 `driver/regproxy/build.ps1 -MeteorLakeProbe` 编译 Windows 11 x64 包，InfVerif /w 和 Inf2Cat 通过，输出 INF、DLL、未签名 CAT。SignTool 在 CAT 中找到了 DLL，因 CAT 缺少签名拒绝验证。普通 regproxy 仍可构建，其原有 Windows 10 reflector 警告 2084 仍出现。KMDF 探测包也通过构建。
+- 检查编译对象，UMDF 诊断配置包含 D0 采集回调；通用 IOCTL 和句柄清理回调仅见于普通代理。Intel 后端 354 项离线检查通过，含共享 Windows 报告对 B0/GF 和空 RFID 的格式测试。脚本自测覆盖唯一设备、过期或未来记录、绑定和读取失败后的恢复。
+- 用替代 SignTool 和证书操作的模拟环境验证了打包脚本的三个分支：一次性私钥成功和签名失败时均进入删除步骤，指定已有证书时保留密钥。真实签名与授信待机主决定。
+- 用 Windows PnP 查询确认首个 HardwareId 精确匹配，UMDF 属性当前为 Empty。`--identify-mtl` 找到物理实例，报告暂无已保存的 D0 记录。活动驱动为 Intel 24.70.0.3 / Netwtw14 / oem399.inf。真实 CSR、绑定、还卡及 WLAN 重连均待实测。
+
 ### 后续实机验收顺序
 
 1. 先核对离线恢复文件及包身份。只读确认原始 CSR_HW_REV、CSR_HW_RF_ID、PCI/subsystem，记录值与候选镜像。A0、未知组合或全一读数在此停止。

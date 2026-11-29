@@ -24,11 +24,14 @@
 
 **范围与风险**　仅在本机本地控制台短暂替换 Intel 功能驱动。Windows WLAN 会中断，设备会重新枚举；可能因签名策略、BAR 资源、设备电源或 PnP 重启要求而失败，也有设备挂起或蓝屏风险。终端或系统异常退出时，进程里的 finally 无法保证执行。测试从本地磁盘启动，备份和本页另存到可从 WinRE 读取的介质。此次目标是取得两个 CSR 和验证还卡。固件启动、DMA、发射、AirDrop 传输均另行批准。
 
-1. **准备。** 机主在场，备好备用联网方式、BitLocker 恢复密钥及上文三包的经校验副本。先记下原 Intel 版本、主包和扩展的发布名，确认本机 Wi-Fi 已连 AP 且 DNS/联网正常。运行 `scripts/mtl-hardware-probe.ps1` 保存绑定基线，运行 `-SelfTest` 检查模拟回滚。当前本地构建的 CAT 未签名，不能进入实机测试。需要先取得可在此机现行 Windows 内核签名策略下加载、与该 INF 和 SYS 匹配的受信任签名包。保留现有系统保护。
-2. **执行。** 机主批准这一轮后，在本地管理员控制台运行下方命令，将路径换成已签名包及备份中实际的原始 Intel INF。脚本核对唯一在线硬件 ID、Intel 提供者、服务、活动 INF 哈希以及 SYS/INF 的目录签名，重新导出活动 Intel 主包并将恢复收据写入 build/mtl-recovery/probe-*。完成这些检查后才临时绑定诊断驱动。
+1. **准备和签名。** 机主在场，备好备用联网方式、BitLocker 恢复密钥及上文三包的经校验副本。记下 Intel 版本、主包和扩展的发布名，确认 Wi-Fi 已连 AP 且 DNS 和联网正常。运行 `scripts/mtl-hardware-probe.ps1` 保存绑定基线，运行 `-SelfTest` 模拟回滚。优先用 UMDF 包。只编译用 `driver/regproxy/build.ps1 -MeteorLakeProbe`，输出未签名。若批准签名，可用原项目的 `scripts/package-driver.ps1 -MeteorLakeProbe` 生成独立的 signed-* 目录。它沿用 SignTool，创建一次性的当前用户代码签名证书，导出公钥并删除私钥。已有合适证书可指定 `-SignerThumbprint`；该证书和私钥由原持有人管理。
+
+   签名和本机信任是两个独立决定。已有受信任签名时，直接进入包校验。若使用项目的本地证书方案，先由机主核对本轮公钥指纹，审阅发行版安装器对 LocalMachine 的 Root 和 TrustedPublisher 两个证书存储的操作，记录各存储中该指纹的原始状态，再决定是否在这台测试机信任该证书。信任变更影响整台机器。签名脚本与采集脚本均不导入证书。仅信任本轮已核对的包签名，并保留其他应用使用的证书。还卡并清理包后，从对应存储移除本轮新增的确切指纹，复查信任基线。设备管理策略拒绝时停止。KMDF 方案另需符合内核签名策略的 INF/SYS 包。[项目安装器](installer/install.ps1) · [打包脚本](scripts/package-driver.ps1)
+
+2. **执行。** 机主批准短暂断网后，在本地管理员控制台运行下方命令，将路径换成本次签名目录及备份中的原始 Intel INF。脚本核对唯一在线硬件 ID、Intel 提供者、服务、活动 INF 哈希以及目录中 INF 和驱动二进制的签名。UMDF 使用 Authenticode 校验，KMDF 使用内核策略。脚本重新导出活动 Intel 主包，并把恢复收据写到 build/mtl-recovery/probe-* 后才临时绑定。另行测试 KMDF 时显式选 -Transport KMDF；省略参数保留旧脚本行为。
 
    ```powershell
-   .\scripts\mtl-hardware-probe.ps1 -CaptureAndRestore -ProbePackage '<受信任探测包目录>' -IntelBackupInf '<离线备份中 netwtw6e.inf 的完整路径>'
+   .\scripts\mtl-hardware-probe.ps1 -CaptureAndRestore -Transport UMDF -ProbePackage '<受信任 UMDF 探测包目录>' -IntelBackupInf '<离线备份中 netwtw6e.inf 的完整路径>'
    ```
 
 3. **采集与自动恢复。** 绑定调用返回后，脚本最多等 30 秒，要求记录中的时间和 PCI/subsystem/PCI revision 对应本轮测试和该设备；将原始结果保存到收据目录的 capture.txt。已知候选、未知变体、全一读数、空 OTP、超时和绑定异常都进入恢复步骤。脚本重新选择导出的 Intel 包，检查同一实例、原 INF、版本、提供者、服务和 PnP OK，然后仅移除本轮新暂存且 INF 哈希相同的探测包。不自动重启。若报告需要重启或恢复失败，就按上文设备管理器、安全模式或 WinRE 路线处理。

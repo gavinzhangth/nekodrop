@@ -41,7 +41,9 @@
 
 空 OTP 的回退分两步。已取得同一设备、同一次采样的 CRF 和 WFPM 时，解码器采用上游 map_crf_id 的类型表、CRF step、slave 位和 WFPM CDB 位重新生成 RFID。上游取得这两个值还要激活 NIC、取得 NIC access 并写 WFPM_CTRL_REG 切换所有权。Windows 的只读 D0 模式在 RF type 为零时返回 needs-crf 并交回原厂驱动。后续若遇到这种设备，需要单独评估带写入的采集步骤。可以在 Windows 用 --decode-mtl 离线重放已有值。[上游取数和映射](https://github.com/torvalds/linux/blob/8d7fe9885c62fc9a95bf55d9db244d9672a8aadc/drivers/net/wireless/intel/iwlwifi/pcie/trans.c#L3996)
 
-Hardware Probe Only 是同一 kdriver 工程的独立 KMDF 构建。PnP 分配资源后核对 BAR0 的总线地址及翻译资源范围，只映射前 160 字节为只读；进入 D0 后再核验 PCI 身份与 Memory Space Enable，读取两个固定 CSR。结果带实例、系统时间、原始值、解码字段和固件前缀，写入设备硬件键。该配置独立链接，安装包只匹配首台测试机的子系统。普通 WiFiCx 构建在映射 BAR 和创建 DMA 前拒绝 MA。第一阶段没有无线接口可供 Windows 维持 Wi-Fi 连接。[诊断入口](kdriver/probe/driver.cpp) · [WDF 设备硬件键](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfdevice/nf-wdfdevice-wdfdeviceopenregistrykey)
+首次识别优先使用发行版 UMDF 代理的独立诊断构建。它复用 regproxy 的 PnP 创建、映射和释放流程。INF 和设备启动代码均核对首台测试机的完整硬件 ID。仅当原始和翻译后的资源列表中有唯一的普通内存窗口、且至少有 8 KiB 时才映射前 160 字节。进入 D0 后通过 WDF 读取两个固定偏移，调用与 iwxradio 相同的 MA 解码器，把带时间的 v1 记录写入该实例的持久 PnP 属性。诊断 DLL 未注册用户 I/O 队列；日常安装器继续使用原来的代理包。还卡后可运行 `winawdl_radio.exe --identify-mtl` 查看保存的采样。[UMDF 入口](driver/regproxy/mtl_probe.cpp) · [项目适配指南](docs/ADDING-A-CARD.md) · [WDF 设备属性](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfdevice/nf-wdfdevice-wdfdeviceassignproperty)
+
+此前实现的独立 KMDF 配置仍可用。PnP 分配资源后核对 BAR0 的总线地址及翻译资源，只读映射前 160 字节。进入 D0 后核验 PCI 身份与 Memory Space Enable，读取相同的两个 CSR，使用相同的报告格式，将记录写入设备硬件键。普通 WiFiCx 构建在创建 DMA 前拒绝 MA。这两个诊断包都需要独占物理设备，临时接管期间 Windows WLAN 会中断。[KMDF 入口](kdriver/probe/driver.cpp) · [恢复方案](MTL-RECOVERY.md)
 
 优先延伸 iwxradio。用 OpenBSD 核对 MA 的命令结构与顺序、Linux 核对硬件识别及 PNVM，再复用上游 BE200 分支中确实同版本的 MLD 层。这个范围能保留管道和应用。整体引入 Linux mac80211/PCI/电源/中断栈需要补 Windows 平台接口，维护成本高。直接使用 Intel 原厂驱动目前没有已证实能提供所需监听、发送和逐时隙换信道的 Windows 公共接口。现有资料支持继续移植 B0，不能证明此 Dell 上的射频、ACK、签名或 DMA 条件一定满足。
 

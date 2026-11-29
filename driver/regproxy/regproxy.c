@@ -6,7 +6,9 @@
 #define WIN32_NO_STATUS
 #include <windows.h>
 #undef WIN32_NO_STATUS
+#ifndef NEKO_MTL_PROBE_ONLY
 #include "regproxy_ioctl.h"
+#endif
 #include <ntstatus.h>
 #include <wdf.h>
 
@@ -18,10 +20,12 @@
 typedef struct _DEVICE_CONTEXT {
   PVOID bar; /* pseudo base address, only valid for the WDF register macros */
   SIZE_T bar_len;
+#ifndef NEKO_MTL_PROBE_ONLY
   PHYSICAL_ADDRESS bar_phys;
   REGPROXY_OP close_ops[REGPROXY_MAX_CLOSE_OPS];
   size_t close_op_count;
   BOOLEAN client_open;
+#endif
 } DEVICE_CONTEXT;
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetCtx)
 
@@ -29,9 +33,22 @@ DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD RpEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE RpEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE RpEvtReleaseHardware;
+#ifdef NEKO_MTL_PROBE_ONLY
+NTSTATUS MtlGetCsrResource(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated,
+                           PHYSICAL_ADDRESS *start, SIZE_T *span);
+NTSTATUS MtlCapture(WDFDEVICE device, PVOID bar);
+EVT_WDF_DEVICE_D0_ENTRY RpEvtProbeD0Entry;
+
+NTSTATUS RpEvtProbeD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Previous) {
+  UNREFERENCED_PARAMETER(Previous);
+  PVOID bar = GetCtx(Device)->bar;
+  return bar ? MtlCapture(Device, bar) : STATUS_DEVICE_NOT_READY;
+}
+#else
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL RpEvtIoDeviceControl;
 EVT_WDF_DEVICE_FILE_CREATE RpEvtFileCreate;
 EVT_WDF_FILE_CLEANUP RpEvtFileCleanup;
+#endif
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
                      PUNICODE_STRING RegistryPath) {
@@ -48,21 +65,30 @@ NTSTATUS RpEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
   WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
   pnp.EvtDevicePrepareHardware = RpEvtPrepareHardware;
   pnp.EvtDeviceReleaseHardware = RpEvtReleaseHardware;
+#ifdef NEKO_MTL_PROBE_ONLY
+  pnp.EvtDeviceD0Entry = RpEvtProbeD0Entry;
+#endif
   WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
+  WDF_OBJECT_ATTRIBUTES attr;
+  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, DEVICE_CONTEXT);
+#ifdef NEKO_MTL_PROBE_ONLY
+  attr.ExecutionLevel = WdfExecutionLevelPassive;
+#else
   WDF_FILEOBJECT_CONFIG files;
   WDF_FILEOBJECT_CONFIG_INIT(&files, RpEvtFileCreate, WDF_NO_EVENT_CALLBACK,
                              RpEvtFileCleanup);
   WdfDeviceInitSetFileObjectConfig(DeviceInit, &files,
                                    WDF_NO_OBJECT_ATTRIBUTES);
-
   /* Device scope serializes the queue against file cleanup, so the close ops
    * never race a batch still in flight from a dying client. */
-  WDF_OBJECT_ATTRIBUTES attr;
-  WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, DEVICE_CONTEXT);
   attr.SynchronizationScope = WdfSynchronizationScopeDevice;
+#endif
   WDFDEVICE dev;
   NTSTATUS st = WdfDeviceCreate(&DeviceInit, &attr, &dev);
+#ifdef NEKO_MTL_PROBE_ONLY
+  return st;
+#else
   if (!NT_SUCCESS(st)) return st;
 
   st = WdfDeviceCreateDeviceInterface(dev, &GUID_DEVINTERFACE_WINAWDL_REGPROXY,
@@ -73,12 +99,19 @@ NTSTATUS RpEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
   WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchSequential);
   queue.EvtIoDeviceControl = RpEvtIoDeviceControl;
   return WdfIoQueueCreate(dev, &queue, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+#endif
 }
 
 NTSTATUS RpEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
                               WDFCMRESLIST Translated) {
-  UNREFERENCED_PARAMETER(Raw);
   DEVICE_CONTEXT *ctx = GetCtx(Device);
+  PHYSICAL_ADDRESS start;
+  SIZE_T length;
+#ifdef NEKO_MTL_PROBE_ONLY
+  NTSTATUS checked = MtlGetCsrResource(Device, Raw, Translated, &start, &length);
+  if (!NT_SUCCESS(checked)) return checked;
+#else
+  UNREFERENCED_PARAMETER(Raw);
   ULONG count = WdfCmResourceListGetCount(Translated);
 
   PCM_PARTIAL_RESOURCE_DESCRIPTOR best = NULL;
@@ -91,12 +124,13 @@ NTSTATUS RpEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw,
   }
   if (!best) return STATUS_DEVICE_CONFIGURATION_ERROR;
 
-  NTSTATUS st = WdfDeviceMapIoSpace(Device, best->u.Memory.Start,
-                                    best->u.Memory.Length, MmNonCached,
-                                    &ctx->bar);
+  start = best->u.Memory.Start;
+  length = best->u.Memory.Length;
+  ctx->bar_phys = start;
+#endif
+  NTSTATUS st = WdfDeviceMapIoSpace(Device, start, length, MmNonCached, &ctx->bar);
   if (!NT_SUCCESS(st)) return st;
-  ctx->bar_len = best->u.Memory.Length;
-  ctx->bar_phys = best->u.Memory.Start;
+  ctx->bar_len = length;
   return STATUS_SUCCESS;
 }
 
@@ -108,10 +142,13 @@ NTSTATUS RpEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated) {
     ctx->bar = NULL;
     ctx->bar_len = 0;
   }
+#ifndef NEKO_MTL_PROBE_ONLY
   ctx->close_op_count = 0;
+#endif
   return STATUS_SUCCESS;
 }
 
+#ifndef NEKO_MTL_PROBE_ONLY
 static BOOLEAN op_is_valid(const REGPROXY_OP *op, SIZE_T bar_len) {
   if (op->width != 1 && op->width != 2 && op->width != 4) return FALSE;
   if (op->kind > REGPROXY_CLEAR_BITS) return FALSE;
@@ -267,3 +304,4 @@ VOID RpEvtFileCleanup(WDFFILEOBJECT FileObject) {
   ctx->close_op_count = 0;
   ctx->client_open = FALSE;
 }
+#endif

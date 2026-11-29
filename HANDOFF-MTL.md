@@ -6,6 +6,8 @@
 
 已将个人 fork 的主线 `4b8e81e` 合入开发分支，原移植提交仍在历史中。合并保留 Bz 的寄存器、收发描述符、MLD 和停止设备的路径。PNVM 共用同一个解析器，覆盖外部文件和新版 Bz/Gl 固件内嵌的 TLV 74。
 
-离线复现先按主线的 scripts/fetch-deps.ps1 准备依赖，再运行 scripts/fetch-mtl-firmware.ps1、scripts/build-radio.ps1 -TestMeteorLake 以及 scripts/build-kdriver.ps1 -HardwareProbeOnly。Windows 上运行 scripts/mtl-hardware-probe.ps1 可查看 Intel 当前绑定和既有探测记录。-SelfTest 只运行模拟事务。实机捕获需另行批准，并取得本机现行内核签名策略接受的包。普通功能驱动继续拒绝 MA。上游规则和 Windows 采集限制见 PORTING-MTL.md，首次绑定方案见 MTL-RECOVERY.md。
+发行版通过 UMDF 代理和用户态 `iwxradio` 驱动 Intel 卡。服务接管设备后，`IwxDevice::open` 先调用 `identify` 读取 CSR_HW_REV 和 CSR_HW_RF_ID。早期 AX211 的上游提交 `f24637b` 根据初始化日志修正了通知组和传输参数。7E40 首次测试用同一 regproxy 的独立 UMDF 构建，在 D0 采集标识并使用 iwxradio 的 MA 解码器。普通服务的 MA 接管仍关闭。[项目适配指南](docs/ADDING-A-CARD.md) · [发行版架构](docs/HOW-IT-WORKS.zh-CN.md)
+
+离线复现使用 `scripts/fetch-deps.ps1`、`scripts/fetch-mtl-firmware.ps1` 和 `scripts/build-radio.ps1 -TestMeteorLake`。UMDF 探测包用 `driver/regproxy/build.ps1 -MeteorLakeProbe` 构建，KMDF 探测包用 `scripts/build-kdriver.ps1 -HardwareProbeOnly` 构建。`scripts/mtl-hardware-probe.ps1` 默认查看绑定和既有记录，`-SelfTest` 模拟事务。下一步是按恢复方案明确批准签名、必要的本地信任和一次短暂断网。采集脚本显式选择 `-Transport UMDF`。本机还没有原始 CSR 采样。[恢复方案](MTL-RECOVERY.md)
 
 2026-11-28 机主授权将队列、监听、接收解析和 Windows 只读探测改动同步到个人 fork 的 `feature/meteor-lake-7e40` 分支。这个分支用于跟踪离线开发；首次实机绑定仍需单独批准。

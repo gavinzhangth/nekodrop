@@ -2,6 +2,9 @@
 /* Real firmware tests run with build-radio.ps1 -TestMeteorLake.
  * The byte buffers below stand in for DMA memory; no device is opened. */
 #pragma once
+#include <windows.h>
+#include <strsafe.h>
+#include "../src/ma_probe_record.h"
 #include "../src/pnvm_dma.h"
 #include "../src/tx_queue.h"
 #include "../src/iwx_channel.h"
@@ -24,6 +27,19 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
     if (length) std::memcpy(out.data() + pos + 8, body.data(), length);
   };
   std::string error;
+  static_assert(ma::csr_hw_rev == IWX_CSR_HW_REV && ma::csr_hw_rf_id == IWX_CSR_HW_RF_ID);
+  wchar_t probe_record[384];
+  constexpr auto capture_time = 134400000000000001LL;
+  check(SUCCEEDED(ma::format_record(StringCchPrintfW, probe_record, capture_time, 0x7e40, 0x4090, 0x8086,
+                                    0x20, 0x441, 0x10d000)) &&
+        std::wstring(probe_record) == L"v=1 time=134400000000000001 pci=8086:7e40 subsys=40908086 pciRev=20 "
+                                L"CSR_HW_REV=0x00000441 CSR_HW_RF_ID=0x0010d000 mac=44 macStep=1 rf=10d "
+                                L"rfStep=0 dash=0 flavor=0 cdb=0 jacket=0 source=csr status=offline-candidate "
+                                L"prefix=iwlwifi-ma-b0-gf-a0 offlineApi=89", "Windows D0 candidate capture format");
+  check(SUCCEEDED(ma::format_record(StringCchPrintfW, probe_record, capture_time, 0x7e40, 0x4090, 0x8086,
+                                    0x20, 0x440, 0)) &&
+        std::wstring(probe_record).find(L"source=csr status=needs-crf prefix= offlineApi=0") != std::wstring::npos,
+        "Windows D0 missing RFID has no firmware grant");
   for (const unsigned device : {0x7e40, 0x2729}) {
     struct Case { unsigned rev, rf; const char *prefix; };
     const Case cases[] = {

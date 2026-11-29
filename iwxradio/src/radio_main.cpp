@@ -45,6 +45,7 @@
 #include "sta_yield.h"
 #include "awdl_schedule.h"
 #include "iwx.h"
+#include "ma_probe_record.h"
 #include "iwxreg.h"
 #include "wifi_sta.h"
 #include "pipe_server.h"
@@ -380,8 +381,8 @@ private:
 
 } // namespace
 
-// The kernel records a sample only when it owns the device in D0. Reading the
-// last sample through SetupAPI also works after Windows has rebound Intel.
+// Read the two packages' saved D0 samples through PnP, including after
+// Windows has restored Intel. This path never opens the radio proxy.
 static int show_mtl_probe_record() {
   HDEVINFO devices = SetupDiGetClassDevsW(nullptr, L"PCI", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
   if (devices == INVALID_HANDLE_VALUE) {
@@ -404,18 +405,25 @@ static int show_mtl_probe_record() {
     constexpr wchar_t ma1[] = L"PCI\\VEN_8086&DEV_7E40&", ma2[] = L"PCI\\VEN_8086&DEV_2729&";
     if (_wcsnicmp(id, ma1, ARRAYSIZE(ma1) - 1) && _wcsnicmp(id, ma2, ARRAYSIZE(ma2) - 1)) continue;
     found = true;
-    HKEY key = SetupDiOpenDevRegKey(devices, &info, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_QUERY_VALUE);
+    std::wprintf(L"%ls\n", id);
     wchar_t record[384]{};
+    DEVPROPTYPE type{};
+    DWORD used = 0;
+    const bool umdf = SetupDiGetDevicePropertyW(devices, &info, &ma::umdf_record_key, &type,
+        reinterpret_cast<PBYTE>(record), sizeof(record), &used, 0) &&
+        type == DEVPROP_TYPE_STRING && used >= sizeof(wchar_t) && used <= sizeof(record) &&
+        used % sizeof(wchar_t) == 0 && record[used / sizeof(wchar_t) - 1] == L'\0';
+    if (umdf) std::wprintf(L"Last UMDF D0 capture: %ls\n", record);
+    HKEY key = SetupDiOpenDevRegKey(devices, &info, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_QUERY_VALUE);
     DWORD size = sizeof(record);
     LONG status = ERROR_INVALID_HANDLE;
     if (key != INVALID_HANDLE_VALUE) {
       status = RegGetValueW(key, nullptr, L"NekodropMtlProbeV1", RRF_RT_REG_SZ, nullptr, record, &size);
       RegCloseKey(key);
     }
-    std::wprintf(L"%ls\n", id);
-    if (status == ERROR_SUCCESS) std::wprintf(L"Last Windows D0 capture: %ls\n", record);
-    else {
-      std::wprintf(L"No readable Windows D0 capture (error %ld).\n", status);
+    if (status == ERROR_SUCCESS) std::wprintf(L"Last KMDF D0 capture: %ls\n", record);
+    else if (!umdf) {
+      std::wprintf(L"No readable Windows D0 capture.\n");
       complete = false;
     }
   }
