@@ -1,6 +1,6 @@
 # Meteor Lake AX211 移植调查
 
-调查基线为 2026-11-24 的 `main@051c038e1f59257d87f91f9ed745c2092dbb8944`。目标是 Dell XPS 14 9440 的 `8086:7E40 / 8086:4090 / REV_20`，先实现 On-Demand。Windows PnP 已确认这块物理网卡及 Intel 驱动；MAC 步进、RF、固件报告的 SKU 和 AWDL 均待实机确认。
+调查基线为 2026-11-24 的 `main@051c038e1f59257d87f91f9ed745c2092dbb8944`。目标是 Dell XPS 14 9440 的 `8086:7E40 / 8086:4090 / REV_20`，先实现 On-Demand。2026-11-30 在 Windows D0 读到 `CSR_HW_REV=0x00000441`、`CSR_HW_RF_ID=0x2010d000`，确认该卡为 MA-B0 / GF-A0、CDB=0。API 89 镜像启动、固件返回的 SKU 和 AWDL 仍待实机验证。[实测记录](MTL-TESTING.md)
 
 ## 上游及代码来源
 

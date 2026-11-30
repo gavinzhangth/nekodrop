@@ -99,9 +99,21 @@ OEM INF 的 Reg_Common_WPP_14 为 WifiDriverIHVSession 配置了 43 个 Enabled 
 - Intel 后端通过 359 项离线检查。普通 UMDF、UMDF 诊断、WiFiCx 和 KMDF 诊断四种构建通过。服务目录自测报告 25 个配置，其中 23 个允许接管。安装、报告和恢复脚本分别通过模拟自测。
 - 采集脚本在没有指定包时默认选 UMDF，仅传入旧 KMDF 包目录时仍选 KMDF，空目录和同时含两种诊断 INF 的目录均被拒绝。本轮未执行实机采集。
 
+## 2026-11-30 首次 Windows UMDF 实机识别与还卡
+
+在 `81a8739` 的 Dell 7E40 / SUBSYS_40908086 / REV_20 诊断构建上，机主批准了一次短暂换卡、签名及临时信任。恢复文件已逐一比对 SHA-256 并另存移动盘。第一次启动本地 PowerShell 进程时因缺少 Get-FileHash 在授信前退出；重试时使用 Windows 自带模块目录。
+
+| 验收项 | 实测结果 |
+|---|---|
+| UMDF D0 采集 | `CSR_HW_REV=0x00000441`，`CSR_HW_RF_ID=0x2010d000`。MAC type 0x44、step 1 (B0)，RF type 0x10d (GF)、step 0，dash=0、flavor=0、CDB=0、jacket=1。 |
+| 固件选择与重放 | 还卡后 `winawdl_radio.exe --identify-mtl` 读到同一条持久化采样。`--decode-mtl 7e40 441 2010d000` 重放得到 `iwlwifi-ma-b0-gf-a0`、offlineApi=89。该结果限于这块卡。此次仅执行固定寄存器读取，固件启动、DMA 和协议收发仍待验证。 |
+| 原厂恢复 | 同一 PCI 实例恢复 Intel 24.70.0.3 / Netwtw14 / oem399.inf，PnP Started。两个原厂扩展 oem400.inf、oem402.inf 均在。 |
+| 联网 | 切换前后 AX211 链路均为 Up，IPv4 为 Internet，DNS 解析成功。GitHub HTTPS 与 Windows 联网检测端点均返回 200。 |
+| 包与信任清理 | DriverStore 查询到 0 个诊断包。此次证书在 LocalMachine Root、TrustedPublisher 和 CurrentUser My 中均无残留。Secure Boot 为开启。 |
+
 ### 后续实机验收顺序
 
-1. 先核对离线恢复文件及包身份。只读确认原始 CSR_HW_REV、CSR_HW_RF_ID、PCI/subsystem，记录值与候选镜像。A0、未知组合或全一读数在此停止。
+1. 本机已取得只读采样并还卡。新设备仍需核对恢复文件、包身份、PCI/subsystem 和独立的原始 CSR。A0、未知组合或全一读数在此停止。
 2. 单独批准上电/DMA 阶段，记录 IML、段数、环参数、ALIVE 版本/长度/status、SKU 匹配、PNVM 完成和超时；每次失败都验证还卡。在获得有效 SKU 之前不选 PNVM 块。
 3. 通过初始化后，依次验证被动 RX、合法信道和时间戳、单播 ACK、信道切换和 AWDL 同步。与苹果设备分别测试双方发现、发件、收件、取消、超时和哈希一致；不依赖共同 WLAN。
 4. On-Demand 每轮结束核对 Intel 驱动、Windows WLAN 及互联网恢复。分开记录服务后台接收、右键发送。Concurrent 再测同/异信道、AP 重连、吞吐和长循环；睡眠、唤醒、异常退出另记。每行记录硬件/系统、固件摘要、提交、模式、对端版本、操作和结果。个人设备名及地址只保留本地。

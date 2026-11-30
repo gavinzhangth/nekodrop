@@ -4,9 +4,11 @@
 
 2026-11-24 查询到当前驱动是 Intel `oem293.inf`（原名 `netwtw6e.inf`，24.40.0.4），两个扩展为 `oem219.inf`（KillerNetworkExtension）和 `oem129.inf`（PieExtension）。`oem49.inf` 是较旧的候选，当前未使用。OEM 编号随重装变化，操作前必须重新查询。
 
-已从 DriverStore 将三个完整包复制至本地 `build/mtl-recovery/`。用 Windows/INF 中已发布 INF 的 SHA-256 选择源目录，再逐文件比对源与副本；主包 13 个文件，两个扩展包各 2 个，每包有一份 SHA-256 清单。该目录被 Git 忽略，清理 build 会删除它。在**任何绑定实验前**另存到可从 WinRE 读取的外部介质，检查清单，准备另一台设备读取本页、已知可用的联网备用方式，以及由机主保管的 BitLocker 恢复密钥。无需把密钥或 WLAN 密码交给协作者。当前只验证了文件副本；回装和 WinRE 流程仍待验证。
+已从 DriverStore 将三个完整包复制至本地 `build/mtl-recovery/`。用 Windows/INF 中已发布 INF 的 SHA-256 选择源目录，再逐文件比对源与副本。主包 13 个文件，两个扩展包各 2 个，每包有一份 SHA-256 清单。该目录被 Git 忽略，清理 build 会删除它。在**任何绑定实验前**另存到可从 WinRE 读取的外部介质，检查清单，准备另一台设备读取本页、已知可用的联网备用方式，以及由机主保管的 BitLocker 恢复密钥。无需把密钥或 WLAN 密码交给协作者。
 
 ### 能进入 Windows 但无线消失
+
+本地采集从驱动绑定到自动还卡的流程可以离线运行。聊天断开时让采集进程继续，读取记录最多等 30 秒，Windows 换驱动还需要额外时间。UMDF 探测包绑定后，设备管理器在“系统设备”中显示 `nekodrop Meteor Lake identity probe (UMDF)`；如果启动失败，也检查“其他设备”。用“属性 → 详细信息 → 硬件 ID”确认 `PCI\VEN_8086&DEV_7E40&SUBSYS_40908086&REV_20`。当窗口意外退出、还卡失败或报告需要重启时，按下文手动处理。
 
 实验前记录服务状态、原来绑定的 INF、实验包分配的 OEM 名称。用设备管理器按硬件 ID 找到物理 AX211。先停止实验服务及无线进程，防止自动重新接管。用“更新驱动程序 → 浏览我的电脑 → 让我从列表中选取 / 从磁盘安装”选择备份主包的 netwtw6e.inf 及对应 AX211。若包已丢失，可在获准的管理员控制台对备份目录执行 `pnputil /add-driver "<备份目录>\*.inf" /subdirs /install`，再检查实际绑定；Windows 会按驱动排名选择。
 
@@ -20,7 +22,9 @@
 2. 仅对已核实的实验包使用 `dism /Image:D:\ /Remove-Driver /Driver:oemNN.inf`。丢失原厂包时，使用 `dism /Image:D:\ /Add-Driver /Driver:E:\mtl-recovery /Recurse`。重新启动，根据需要通过安全模式阻止实验服务自动启动；复查 PnP 和 WLAN。
 3. 保留本地 minidump、SetupAPI.dev.log、失败阶段和原厂还卡结果。若仍不能启动，使用预备好的系统还原点或既有系统备份；停止后续实验。
 
-## 第一次 Windows Hardware Probe Only 测试方案（待机主批准）
+## 第一次 Windows Hardware Probe Only 测试方案
+
+2026-11-30 已获机主批准，完成 UMDF 采集并在正常 Windows 中自动恢复原厂驱动，联网及证书清理验收通过。三个原厂包、校验清单和离线说明已另存到移动盘。安全模式和 WinRE 仍是未经实机演练的备用步骤。[实测记录](MTL-TESTING.md)
 
 **范围与风险**　仅在本机本地控制台短暂替换 Intel 功能驱动。Windows WLAN 会中断，设备会重新枚举；可能因签名策略、BAR 资源、设备电源或 PnP 重启要求而失败，也有设备挂起或蓝屏风险。终端或系统异常退出时，进程里的 finally 无法保证执行。测试从本地磁盘启动，备份和本页另存到可从 WinRE 读取的介质。此次目标是取得两个 CSR 和验证还卡。固件启动、DMA、发射、AirDrop 传输均另行批准。
 
