@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// MA PCI probe and firmware prefix rules shared by KMDF and the radio.
+// MA PCI probe and firmware prefix rules shared by both probes and the radio.
 #pragma once
 
 namespace ma {
@@ -19,6 +19,16 @@ struct Variant {
   Word mac, mac_step, effective_rf, rf, rf_step, dash, flavor;
   bool cdb, jacket, from_crf;
   unsigned offline_api;
+
+  void decode_rf(Word id) {
+    effective_rf = id;
+    rf = (id >> 12) & 0xfff;
+    rf_step = (id >> 8) & 15;
+    dash = (id >> 4) & 15;
+    flavor = id & 15;
+    cdb = (id & (1u << 28)) != 0;
+    jacket = (id & (1u << 29)) != 0;
+  }
 };
 
 inline unsigned crf_type(unsigned crf) {
@@ -42,22 +52,18 @@ inline Variant identify(unsigned device, Word revision, Word raw_rf,
   v.mac_step = revision & 15;
   v.effective_rf = raw_rf;
   if (!matches(device)) { v.status = "wrong-pci-id"; return v; }
-  if (!revision || revision == ~0u || raw_rf == ~0u) return v;
+  if (raw_rf == ~0u) return v;
+  v.decode_rf(raw_rf);
+  if (!revision || revision == ~0u) return v;
   if (v.mac != 0x44) { v.status = "unexpected-mac"; return v; }
-  if (!((raw_rf >> 12) & 0xfff)) {
+  if (!v.rf) {
     if (!otp) { v.status = "needs-crf"; return v; }
     unsigned type = crf_type(otp->crf);
     if (!type || otp->wfpm == ~0u) { v.status = "unknown-crf"; return v; }
     const bool cdb = (otp->crf & (1u << 19)) || (otp->wfpm & 0x10);
-    v.effective_rf = (type << 12) | (((otp->crf >> 24) & 15) << 8) | (Word(cdb) << 28);
+    v.decode_rf((type << 12) | (((otp->crf >> 24) & 15) << 8) | (Word(cdb) << 28));
     v.from_crf = true;
   }
-  v.rf = (v.effective_rf >> 12) & 0xfff;
-  v.rf_step = (v.effective_rf >> 8) & 15;
-  v.dash = (v.effective_rf >> 4) & 15;
-  v.flavor = v.effective_rf & 15;
-  v.cdb = (v.effective_rf & (1u << 28)) != 0;
-  v.jacket = (v.effective_rf & (1u << 29)) != 0;
   const char *radio;
   char rf_letter = step_letter(v.rf_step);
   switch (v.rf) {

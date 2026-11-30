@@ -4,6 +4,7 @@
 #pragma once
 #include "dma.h"
 #include "fw.h"
+#include "iwxreg.h"
 #include <algorithm>
 #include <cstring>
 
@@ -20,10 +21,10 @@ inline std::vector<size_t> pnvm_reservations(const std::vector<PnvmSection> &sec
 
 inline bool stage_pnvm(const PnvmSection &s, const std::vector<uint8_t> &raw, bool fragmented,
                        const std::vector<DmaBuf> &buffers, DmaBuf map) {
-  if (s.size == 0 || s.size > UINT32_MAX || s.chunks.empty() || s.chunks.size() > kPnvmMaxChunks)
+  if (s.size == 0 || s.size > UINT32_MAX || s.chunks.empty() || s.chunks.size() > IWX_IPC_DRAM_MAP_ENTRY_NUM_MAX)
     return false;
   if (buffers.size() < (fragmented ? s.chunks.size() : 1)) return false;
-  if (fragmented && (!map || map.size < kPnvmMaxChunks * sizeof(uint64_t))) return false;
+  if (fragmented && (!map || map.size < sizeof(iwx_prph_scratch_mem_desc_addr_array))) return false;
   // Validate the entire SKU before changing any DMA-visible bytes. A bad
   // late chunk must leave the previously staged SKU and its table intact.
   size_t total = 0;
@@ -37,13 +38,14 @@ inline bool stage_pnvm(const PnvmSection &s, const std::vector<uint8_t> &raw, bo
     total += chunk.size;
   }
   if (total != s.size) return false;
-  if (fragmented) std::memset(map.va, 0, kPnvmMaxChunks * sizeof(uint64_t));
+  auto *addresses = reinterpret_cast<iwx_prph_scratch_mem_desc_addr_array *>(map.va);
+  if (fragmented) std::memset(addresses, 0, sizeof(*addresses));
   size_t offset = 0;
   for (size_t i = 0; i < s.chunks.size(); ++i) {
     const auto &chunk = s.chunks[i];
     const auto &buf = buffers[fragmented ? i : 0];
     std::memcpy(buf.va + (fragmented ? 0 : offset), raw.data() + chunk.offset, chunk.size);
-    if (fragmented) std::memcpy(map.va + i * sizeof(buf.pa), &buf.pa, sizeof(buf.pa));
+    if (fragmented) addresses->mem_descs[i] = htole64(buf.pa);
     offset += chunk.size;
   }
   return true;

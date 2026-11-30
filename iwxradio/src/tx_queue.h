@@ -18,7 +18,8 @@ inline bool ma_command_reply_matches(uint32_t id, const iwx_cmd_header &hdr) {
 
 inline QueueConfigApi queue_config_api(const Firmware &fw) {
   const uint8_t ver = fw.cmd_version(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD);
-  if (ver == IWX_FW_CMD_VER_UNKNOWN && !fw.has_capa(kMldApi)) return QueueConfigApi::Legacy;
+  if (ver == IWX_FW_CMD_VER_UNKNOWN && !fw.has_capa(IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT))
+    return QueueConfigApi::Legacy;
   if (ver == 3 && fw.notif_version(IWX_DATA_PATH_GROUP, IWX_SCD_QUEUE_CONFIG_CMD) == 2)
     return QueueConfigApi::V3;
   return QueueConfigApi::Unsupported;

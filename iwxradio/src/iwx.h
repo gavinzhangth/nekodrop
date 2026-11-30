@@ -234,8 +234,8 @@ private:
     unsigned count = 0, qid = 0, cur = 0, tail = 0, queued = 0;
   };
   struct CmdSlot {
-    uint32_t command = 0;
-    bool pending = false, want_resp = false, narrow = false, failed = false;
+    uint32_t command = UINT32_MAX; /* an unused slot has no command group */
+    bool pending = false, want_resp = false, failed = false;
     std::vector<uint8_t> resp;
   };
 

@@ -79,7 +79,7 @@ bool Firmware::has_ma_listener_api() const {
   // MA-89 declares MAC and LINK v2. An omitted STA_CONFIG entry selects v1
   // in iwlwifi mvm/mld-sta.c and OpenBSD iwx_mld_add_sta_cmd.
   const uint8_t sta = cmd_version(IWX_MAC_CONF_GROUP, IWX_STA_CONFIG_CMD);
-  return has_capa(kMldApi) && cmd_version(IWX_MAC_CONF_GROUP, IWX_MAC_CONFIG_CMD) == 2 &&
+  return has_capa(IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT) && cmd_version(IWX_MAC_CONF_GROUP, IWX_MAC_CONFIG_CMD) == 2 &&
          cmd_version(IWX_MAC_CONF_GROUP, IWX_LINK_CONFIG_CMD) == 2 &&
          (sta == IWX_FW_CMD_VER_UNKNOWN || sta == 1) &&
          cmd_version(IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) == 4 &&
@@ -235,7 +235,7 @@ bool parse_pnvm(const std::vector<uint8_t> &raw, uint32_t mac, uint32_t rf,
         error = "invalid PNVM memory descriptor length";
         return false;
       }
-      if (size == header || block.chunks.size() == kPnvmMaxChunks) {
+      if (size == header || block.chunks.size() == IWX_IPC_DRAM_MAP_ENTRY_NUM_MAX) {
         error = "empty PNVM payload or too many chunks";
         return false;
       }

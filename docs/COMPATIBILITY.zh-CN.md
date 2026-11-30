@@ -28,7 +28,7 @@ nekodrop 在用户态直接驱动无线网卡芯片，使 Windows 原生运行�
 | Intel Wireless-AC 9560 / 9462 / 9461（Qu/QuZ CNVi） | 同 AX201 | `Qu/QuZ-jf-b0-68` | 同时连 Wi-Fi / 按需 | ⚠️ 已内置，待实测 |
 | Intel Wi-Fi 6E AX411 / Killer AX1690（CNVi） | 同 AX211 | `so-a0-gf4-a0-68` + PNVM | 同时连 Wi-Fi / 按需 | ⚠️ 已内置，待实测（[#7](../../../issues/7)） |
 | Intel Wi-Fi 6 AX203 / 9560（So CNVi） | 同 AX211 | `so-a0-hr/jf-b0-68` | 同时连 Wi-Fi / 按需 | ⚠️ 已内置，待实测 |
-| Intel Meteor Lake（Ma） | `7E40` `2729` | MA-B0/GF API 89 和 PNVM | 优先按需模式 | 已做离线测试，待实机验证。[移植记录](../PORTING-MTL.md) |
+| Intel Meteor Lake（Ma） | `7E40` `2729` | B0/GF 的离线候选为 API 89 和 PNVM | 按需模式开发中 | 普通服务尚未启用接管。固件选择取决于 MAC 和 RF 标识。[移植记录](../PORTING-MTL.md) |
 | Intel SnJ | `2726` | SoSnj | — | 缺少固件 |
 | **Intel Wi-Fi 7 BE200**（`bz`/`gl` 族） | `272B` | API 100，MLD | 同时连 Wi-Fi / 按需 | 🧪 **已内置，实验性，还没在真机上跑过**（[BE200.md](BE200.md)）；BE201/BE211 CNVi（`A840` `7740` `E440`）需要 CNVi 硬件 |
 | 老款 Intel 9260（`2526`）/ 8–9 代 9560（`9DF0`/`A370`） | `2526` `9DF0` `A370` | `iwm` 旧式 FH DMA | — | ❌ 暂不支持（上游 `hal_iwm` 无 AWDL 支持） |

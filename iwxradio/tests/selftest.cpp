@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
   /* Bz family (BE200) and MLD API */
   EXPECT_SIZE(iwx_rx_completion_desc_bz, 4);
   EXPECT_SIZE(iwx_bz_bc_tbl, 8192);
-  EXPECT_SIZE(iwx_prph_scratch_mem_desc_addr_array, 256);
+  EXPECT_SIZE(iwx_prph_scratch_mem_desc_addr_array, 512);
   EXPECT_SIZE(iwx_mac_config_cmd, 52);       /* MAC_CONTEXT_CONFIG_CMD_API_S_VER_2 / _VER_3 */
   EXPECT_SIZE(iwx_link_config_cmd, 208);     /* LINK_CONTEXT_CONFIG_CMD_API_S_VER_1..9 */
   EXPECT_SIZE(iwx_sta_cfg_cmd_v1, 96);       /* STA_CMD_API_S_VER_1 */

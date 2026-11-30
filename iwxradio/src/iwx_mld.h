@@ -56,7 +56,7 @@
 #define IWX_BZ_UREG_LMAC1_CURRENT_PC                    (0xa05c20)
 
 #define IWX_TFD_QUEUE_BC_SIZE_BZ                        4096u
-#define IWX_IPC_DRAM_MAP_ENTRY_NUM_MAX                  32u
+#define IWX_IPC_DRAM_MAP_ENTRY_NUM_MAX                  64u
 
 /* ---- Firmware TLV & capability additions (API 86..100) ---- */
 #define IWX_UCODE_TLV_PNVM_DATA                         74u

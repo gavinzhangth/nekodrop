@@ -40,6 +40,15 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
                                     0x20, 0x440, 0)) &&
         std::wstring(probe_record).find(L"source=csr status=needs-crf prefix= offlineApi=0") != std::wstring::npos,
         "Windows D0 missing RFID has no firmware grant");
+  check(SUCCEEDED(ma::format_record(StringCchPrintfW, probe_record, capture_time, 0x7e40, 0x4090, 0x8086,
+                                    0x20, 0x441, 0x300007a3)) &&
+        std::wstring(probe_record).find(L"rf=0 rfStep=7 dash=a flavor=3 cdb=1 jacket=1 "
+                                        L"source=csr status=needs-crf prefix= offlineApi=0") != std::wstring::npos,
+        "Missing RF type preserves the other readable RF fields");
+  const auto unexpected = ma::identify(0x7e40, 0x431, 0x2010d7a3);
+  check(std::strcmp(unexpected.status, "unexpected-mac") == 0 && unexpected.rf == 0x10d &&
+        unexpected.rf_step == 7 && unexpected.jacket && !unexpected.prefix[0] && !unexpected.offline_api,
+        "Unexpected MAC records the RF without selecting firmware");
   for (const unsigned device : {0x7e40, 0x2729}) {
     struct Case { unsigned rev, rf; const char *prefix; };
     const Case cases[] = {
@@ -248,24 +257,48 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
   check(ok, "PNVM SKU, MAC/RF, separator and memory descriptor");
   if (ok) {
     uint8_t first[8]{}, second[8]{};
-    std::array<uint64_t, kPnvmMaxChunks> map{};
+    iwx_prph_scratch_mem_desc_addr_array map{};
     std::vector<DmaBuf> buffers{{first, 0x100001000ull, sizeof(first)}, {second, 0x100002000ull, sizeof(second)}};
-    DmaBuf table{reinterpret_cast<uint8_t *>(map.data()), 0x3000, sizeof(map)};
+    DmaBuf table{reinterpret_cast<uint8_t *>(&map), 0x3000, sizeof(map)};
     check(pnvm_reservations(sections, true) == std::vector<size_t>{2,1} &&
           stage_pnvm(sections[0], bytes, true, buffers, table) &&
-          map[0] == buffers[0].pa && map[1] == buffers[1].pa && !map[2] &&
+          map.mem_descs[0] == buffers[0].pa && map.mem_descs[1] == buffers[1].pa && !map.mem_descs[2] &&
           first[0] == 11 && first[1] == 12 && second[0] == 13, "fragmented PNVM address table and payloads");
     check(pnvm_reservations(sections, false) == std::vector<size_t>{3} &&
           stage_pnvm(sections[0], bytes, false, buffers, {}) && first[2] == 13, "legacy contiguous PNVM");
     buffers[1].size = 0;
     first[0] = 55;
-    map[0] = 66;
-    check(!stage_pnvm(sections[0], bytes, true, buffers, table) && first[0] == 55 && map[0] == 66,
+    map.mem_descs[0] = 66;
+    check(!stage_pnvm(sections[0], bytes, true, buffers, table) && first[0] == 55 && map.mem_descs[0] == 66,
           "failed PNVM staging preserves prior DMA data and address table");
   }
   check(parse_pnvm(bytes, 0x37, 0x10d, sections, error) && sections.empty(), "PNVM excludes other MAC");
   bytes.pop_back();
   check(!parse_pnvm(bytes, 0x44, 0x10d, sections, error), "PNVM partial padding rejected");
+
+  {
+    std::vector<uint8_t> full;
+    tlv(full, IWX_UCODE_TLV_PNVM_SKU, {1,0,0,0, 0,0,0,0, 0,0,0,0});
+    tlv(full, IWX_UCODE_TLV_HW_TYPE, {0x44,0,0x0d,1});
+    uint8_t payloads[64]{};
+    std::vector<DmaBuf> buffers;
+    for (unsigned i = 0; i < 64; ++i) {
+      tlv(full, IWX_UCODE_TLV_SEC_RT, {0,0,0,0, static_cast<uint8_t>(i + 1)});
+      buffers.push_back({&payloads[i], 0x100001000ull + 4096ull * i, 1});
+    }
+    iwx_prph_scratch_mem_desc_addr_array map{};
+    DmaBuf table{reinterpret_cast<uint8_t *>(&map), 0x3000, sizeof(map)};
+    const bool parsed = parse_pnvm(full, 0x44, 0x10d, sections, error) && sections.size() == 1;
+    check(parsed && stage_pnvm(sections[0], full, true, buffers, table) && payloads[63] == 64 &&
+          map.mem_descs[63] == buffers.back().pa, "PNVM stages all 64 wire-format addresses");
+    --table.size;
+    map.mem_descs[0] = 7;
+    payloads[0] = 8;
+    check(parsed && !stage_pnvm(sections[0], full, true, buffers, table) && map.mem_descs[0] == 7 &&
+          payloads[0] == 8, "PNVM refuses a short address table before copying");
+    tlv(full, IWX_UCODE_TLV_SEC_RT, {0,0,0,0, 65});
+    check(!parse_pnvm(full, 0x44, 0x10d, sections, error), "PNVM rejects a 65th fragment");
+  }
 
   // Exercise the shipping PNVM files on every normal Intel build.
   if (legacy_dir) {
@@ -297,7 +330,8 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
     std::printf("     %s: %zu section records, IML %zu bytes\n", fw.version.c_str(), fw.regular.size(), fw.iml_len);
     check(fw.has_ma_listener_api() == (api == 89), "MA listener checks the MAC, link, station, PHY and queue ABI");
     check(fw.version.rfind(std::to_string(api) + ".", 0) == 0 && fw.regular.size() == 60 && fw.iml_len &&
-          fw.has_capa(kMldApi) && fw.has_capa(kFragmentedPnvm) && fw.has_capa(129) == (api == 89) &&
+          fw.has_capa(IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT) && fw.has_capa(IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG) &&
+          fw.has_capa(129) == (api == 89) &&
           queue_config_api(fw) == QueueConfigApi::V3 && fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE) == 6 &&
           fw.cmd_version(IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) == 4 &&
           fw.cmd_version(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD) == 2 &&

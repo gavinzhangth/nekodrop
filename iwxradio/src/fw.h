@@ -60,8 +60,6 @@ struct PnvmSection {
   std::vector<PnvmChunk> chunks;
   size_t size = 0;
 };
-constexpr size_t kPnvmMaxChunks = 64; /* IPC_DRAM_MAP_ENTRY_NUM_MAX */
-constexpr unsigned kFragmentedPnvm = 32, kMldApi = 110;
 bool parse_pnvm(const std::vector<uint8_t> &raw, uint32_t mac, uint32_t rf,
                 std::vector<PnvmSection> &sections, std::string &error);
 

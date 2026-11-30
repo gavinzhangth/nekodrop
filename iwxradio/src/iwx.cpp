@@ -8,7 +8,6 @@
  * by side.
  */
 #include "iwx.h"
-#include "pnvm_dma.h"
 
 #include "plat.h"
 
@@ -21,6 +20,7 @@
 #include "iwxreg.h"
 #include "iwx_channel.h"
 #include "iwx_mpdu.h"
+#include "pnvm_dma.h"
 #include "tx_queue.h"
 
 namespace {
@@ -260,7 +260,7 @@ bool IwxDevice::alloc_rings(std::string &error) {
   }
   need.push_back(pages_of(IWX_RX_MQ_RING_COUNT * rx_used_elem));
   need.push_back(pages_of(IWX_RX_MQ_RING_COUNT * (gen3() ? sizeof(iwx_rx_transfer_desc) : sizeof(uint64_t))));
-  const bool fragmented = _fw.has_capa(kFragmentedPnvm);
+  const bool fragmented = _fw.has_capa(IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG);
   const auto pnvm_sizes = pnvm_reservations(_pnvm_sections, fragmented);
   for (size_t bytes : pnvm_sizes) need.push_back(pages_of(bytes));
   if (fragmented && !pnvm_sizes.empty()) need.push_back(1);
@@ -717,7 +717,7 @@ bool IwxDevice::load_firmware(std::string &error) {
    * but its buffer has to come from the pool before trim() hands the rest
    * back: allocated afterwards it never fit ("PNVM: out of DMA memory"), and
    * the firmware asserted at NVM_ACCESS_COMPLETE (issues #2, #7, #8). */
-  const bool fragmented = _fw.has_capa(kFragmentedPnvm);
+  const bool fragmented = _fw.has_capa(IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG);
   _pnvm_buffers.clear();
   for (size_t bytes : pnvm_reservations(_pnvm_sections, fragmented)) {
     DmaBuf buf = _dma.alloc(bytes, 4096);
@@ -725,7 +725,7 @@ bool IwxDevice::load_firmware(std::string &error) {
     _pnvm_buffers.push_back(buf);
   }
   if (fragmented && !_pnvm_buffers.empty()) {
-    _pnvm_map = _dma.alloc(kPnvmMaxChunks * sizeof(uint64_t), 4096);
+    _pnvm_map = _dma.alloc(sizeof(iwx_prph_scratch_mem_desc_addr_array), 4096);
     if (!_pnvm_map) { error = "out of DMA memory for PNVM address table"; return false; }
   }
   _dma.trim();
@@ -939,9 +939,9 @@ bool IwxDevice::load_firmware(std::string &error) {
  * or descriptor pointer array when FRAGMENTED_PNVM_IMG is set); then the
  * doorbell, and the firmware answers PNVM_INIT_COMPLETE. */
 bool IwxDevice::load_pnvm() {
-  const bool fragmented = _fw.has_capa(kFragmentedPnvm);
+  const bool fragmented = _fw.has_capa(IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG);
   if (_sku_id == std::array<uint32_t, 3>{}) {
-    if (cards::is_meteor_lake(_proxy.device())) { _log("PNVM: ALIVE has no SKU"); return false; }
+    if (ma::matches(_proxy.device())) { _log("PNVM: ALIVE has no SKU"); return false; }
     return true;
   }
   const auto it = std::find_if(_pnvm_sections.begin(), _pnvm_sections.end(),
@@ -956,8 +956,8 @@ bool IwxDevice::load_pnvm() {
     cfg.pnvm_size = htole32(static_cast<uint32_t>(it->size));
     _log("PNVM: " + std::to_string(it->size) + " bytes for this SKU (" +
          std::to_string(it->chunks.size()) + " chunks)");
-  } else if (cards::is_meteor_lake(_proxy.device())) {
-    _log("PNVM: no hardware/SKU match for required fragmented image");
+  } else if (ma::matches(_proxy.device())) {
+    _log("PNVM: no hardware/SKU match for required image");
     return false;
   } else {
     _log("PNVM: none for this SKU; the firmware goes on without it");
@@ -1101,28 +1101,27 @@ bool IwxDevice::open(const Options &options, std::string &error) {
   std::string path = _opt.firmware_dir;
   if (!path.empty() && path.back() != '\\' && path.back() != '/') path += '\\';
   if (!_fw.load(path + _fw_name, error)) return false;
-  const bool ma = cards::is_meteor_lake(_proxy.device());
-  if (ma && !_fw.has_ma_listener_api()) {
+  const bool meteor_lake = ma::matches(_proxy.device());
+  if (meteor_lake && !_fw.has_ma_listener_api()) {
     error = "unsupported MA listener firmware command versions";
     return false;
   }
-  _use_mld = bz() || ma;
+  _use_mld = bz() || meteor_lake;
   _pnvm_sections.clear();
   _pnvm_raw.clear();
   if (gen3()) {
-    const bool required = ma;
     if (_fw.pnvm && _fw.pnvm_len) {
       _pnvm_raw.assign(_fw.pnvm, _fw.pnvm + _fw.pnvm_len);
     } else if (!_card.pnvm.empty()) {
       std::string read_error;
       if (!plat_read_file(path + _card.pnvm, _pnvm_raw, read_error)) {
-        if (required) { error = read_error; return false; }
+        if (meteor_lake) { error = read_error; return false; }
         _log("PNVM: " + read_error);
       }
     }
     if (!_pnvm_raw.empty() && !parse_pnvm(_pnvm_raw, cards::mac_type(_hw_rev),
                                           cards::rf_type(_hw_rf_id), _pnvm_sections, error)) return false;
-    if (required && _pnvm_sections.empty()) {
+    if (meteor_lake && _pnvm_sections.empty()) {
       error = "PNVM has no section for this MAC/RF";
       return false;
     }
@@ -1232,8 +1231,7 @@ int IwxDevice::send_cmd(uint32_t id, const void *data, size_t len, bool want_res
 
   uint32_t code = id;
   slot.command = id;
-  slot.narrow = iwx_cmd_groupid(code) == 0;
-  if (slot.narrow) code = IWX_WIDE_ID(IWX_LONG_GROUP, code);
+  if (iwx_cmd_groupid(id) == IWX_LEGACY_GROUP) code = IWX_WIDE_ID(IWX_LONG_GROUP, id);
 
   /* Every command in its own page (no adjacent pages needed for the ring). */
   auto *cmd = reinterpret_cast<iwx_device_cmd *>(_cmd_big[idx].va);
@@ -2917,7 +2915,7 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
   const size_t plen = len - sizeof(pkt->len_n_flags) - sizeof(pkt->hdr);
   const uint8_t *payload = pkt->data;
 
-  if (qid == IWX_DQA_CMD_QUEUE && cards::is_meteor_lake(_proxy.device())) {
+  if (qid == IWX_DQA_CMD_QUEUE && ma::matches(_proxy.device())) {
     if (idx >= int(_cmd_slots.size()) || !_cmd_slots[idx].pending ||
         !ma_command_reply_matches(_cmd_slots[idx].command, pkt->hdr)) return;
   }
@@ -2925,7 +2923,7 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
   /* Narrow commands were sent in the long group; answers may come back in
    * either. */
   if (iwx_cmd_groupid(code) == IWX_LONG_GROUP && qid == IWX_DQA_CMD_QUEUE &&
-      idx < int(_cmd_slots.size()) && _cmd_slots[idx].narrow)
+      idx < int(_cmd_slots.size()) && iwx_cmd_groupid(_cmd_slots[idx].command) == IWX_LEGACY_GROUP)
     code = iwx_cmd_opcode(code);
   /* So may a notification with a legacy ID: Linux's notification wait
    * takes WIDE_ID(LONG_GROUP, x) for x (DEF_ID). Missing that loses
@@ -2965,7 +2963,7 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
     FwAlive alive;
     bool valid = decode_alive(ver, payload, plen, alive);
     // Existing radios also use the v5 prefix of longer notifications.
-    if (!valid && !cards::is_meteor_lake(_proxy.device())) {
+    if (!valid && !ma::matches(_proxy.device())) {
       const size_t prefix_len = std::min(plen, sizeof(iwx_alive_resp_v5));
       valid = decode_alive(IWX_FW_CMD_VER_UNKNOWN, payload, prefix_len, alive);
     }
@@ -2985,7 +2983,7 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
     if (plen == sizeof(status)) std::memcpy(&status, payload, sizeof(status));
     _log(plen == sizeof(status) ? "PNVM: completion status " + hex(status) : "PNVM: invalid completion length");
     // Legacy firmware follows iwlwifi and treats the status as informational.
-    _pnvm_ok = !cards::is_meteor_lake(_proxy.device()) || (plen == sizeof(status) && status == 0);
+    _pnvm_ok = !ma::matches(_proxy.device()) || (plen == sizeof(status) && status == 0);
     _pnvm_done = true;
     break;
   }

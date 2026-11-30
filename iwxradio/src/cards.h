@@ -51,15 +51,13 @@ inline uint16_t family_device(const std::string &name) {
   return 0;
 }
 
-constexpr bool is_meteor_lake(uint32_t device) { return ma::matches(device); }
-
 constexpr uint32_t legacy_hw_rev(uint32_t raw) { return (raw & 0xfff0) | ((raw & 3) << 2); }
 
 /* Use the physical PCI ID and raw CSR_HW_REV. MA needs all four step bits.
  * A model selected by hand only supplies legacy transport defaults. */
 inline CardInfo select(uint16_t device, uint32_t raw_rev, uint32_t rf_id, uint16_t manual_device = 0) {
   CardInfo c;
-  if (is_meteor_lake(device)) {
+  if (ma::matches(device)) {
     c.name = "Intel Ma (Meteor Lake CNVi)";
     c.ax210 = true;
     const auto variant = ma::identify(device, raw_rev, rf_id);

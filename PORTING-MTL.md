@@ -15,7 +15,7 @@
 
 `installer/install.ps1` 的检测表、`CardCatalog.MatchActive` 和 `driver/regproxy/winawdl_regproxy.inf` 共同决定能否接管。现有 So AX211 经 `Supervisor`、`IwxBackend.BuildArgs` 启动无线进程，`IwxDevice::open → identify → Firmware::load → alloc_rings → start_hw → load_firmware → load_pnvm → run_init_sequence`。随后 `start_monitor` 建立监听 MAC、PHY、binding、站点和队列。`handle_mpdu` 与发送完成处理连接 `radio_main.cpp` 的设备循环。命名管道 `winawdl-radio` 对接 awdld；AWDL 同步、IPv6/mDNS、HTTPS 收发、BLE 唤醒、后台服务和资源管理器菜单可复用。 [无线入口](https://github.com/zheznanohana/nekodrop/blob/051c038/iwxradio/src/iwx.cpp#L930) · [服务和管道契约](docs/ADDING-A-CARD.md)
 
-默认路径的寄存器代理是 **UMDF 2**，通过 Windows 驱动框架访问 BAR，用户态后端使用 AWE DMA 并轮询。另一个可选路径 `kdriver/` 是 WiFiCx/KMDF，复用相同 HAL，经 WDF common buffer、BAR 和私有 IOCTL 提供服务。对第一种路径，预计框架可复用；产品启用至少还需适配 INF、服务、安装器及恢复表。是否需要内核改动取决于本机 BAR、IOMMU/DMA 可达性、签名政策和电源生命周期，不可只凭编译判定。两个 Wi-Fi Direct 虚拟适配器共享一个物理射频。 [架构](docs/DESIGN.md) · [内核路径](docs/KERNEL.md)
+发行版通过 **UMDF 2** 代理访问 BAR，由用户态 Intel 后端使用 AWE DMA 并轮询。MA 继续沿用这条路径。`kdriver/` 是已搁置的 WiFiCx 实验，打包脚本仍会编译它，默认安装流程使用 UMDF。独立 KMDF 只读探测包保留作单独诊断。服务、代理 INF、安装器和恢复工具启用 MA 日常接管前，还需验证用户态后端的 DMA、固件、收发及还卡。两个 Wi-Fi Direct 虚拟适配器共享一个物理射频。[架构说明](docs/HOW-IT-WORKS.zh-CN.md) · [适配指南](docs/ADDING-A-CARD.md) · [打包入口](scripts/build-installer.ps1)
 
 ## 识别、固件与传输
 

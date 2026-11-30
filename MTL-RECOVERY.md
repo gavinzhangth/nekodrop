@@ -28,7 +28,7 @@
 
    签名和本机信任是两个独立决定。已有受信任签名时，直接进入包校验。若使用项目的本地证书方案，先由机主核对本轮公钥指纹，审阅发行版安装器对 LocalMachine 的 Root 和 TrustedPublisher 两个证书存储的操作，记录各存储中该指纹的原始状态，再决定是否在这台测试机信任该证书。信任变更影响整台机器。签名脚本与采集脚本均不导入证书。仅信任本轮已核对的包签名，并保留其他应用使用的证书。还卡并清理包后，从对应存储移除本轮新增的确切指纹，复查信任基线。设备管理策略拒绝时停止。KMDF 方案另需符合内核签名策略的 INF/SYS 包。[项目安装器](installer/install.ps1) · [打包脚本](scripts/package-driver.ps1)
 
-2. **执行。** 机主批准短暂断网后，在本地管理员控制台运行下方命令，将路径换成本次签名目录及备份中的原始 Intel INF。脚本核对唯一在线硬件 ID、Intel 提供者、服务、活动 INF 哈希以及目录中 INF 和驱动二进制的签名。UMDF 使用 Authenticode 校验，KMDF 使用内核策略。脚本重新导出活动 Intel 主包，并把恢复收据写到 build/mtl-recovery/probe-* 后才临时绑定。另行测试 KMDF 时显式选 -Transport KMDF；省略参数保留旧脚本行为。
+2. **执行。** 机主批准短暂断网后，在本地管理员控制台运行下方命令，将路径换成本次签名目录及备份中的原始 Intel INF。脚本核对唯一在线硬件 ID、Intel 提供者、服务、活动 INF 哈希以及目录中 INF 和驱动二进制的签名。UMDF 使用 Authenticode 校验，KMDF 使用内核策略。脚本重新导出活动 Intel 主包，并把恢复收据写到 build/mtl-recovery/probe-* 后才临时绑定。采集时省略传输类型和包路径会选 UMDF。仅指定包路径的旧命令按目录中唯一的诊断 INF 选择类型，显式指定 KMDF 仍可选用内核探测包。脚本无参数运行仍是只读查询。
 
    ```powershell
    .\scripts\mtl-hardware-probe.ps1 -CaptureAndRestore -Transport UMDF -ProbePackage '<受信任 UMDF 探测包目录>' -IntelBackupInf '<离线备份中 netwtw6e.inf 的完整路径>'

@@ -5,7 +5,7 @@ param(
   [Parameter(Mandatory,ParameterSetName='Capture')][switch]$CaptureAndRestore,
   [Parameter(Mandatory,ParameterSetName='Capture')][string]$IntelBackupInf,
   [Parameter(ParameterSetName='Capture')][string]$ProbePackage,
-  [Parameter(ParameterSetName='Capture')][ValidateSet('UMDF','KMDF')][string]$Transport = 'KMDF',
+  [Parameter(ParameterSetName='Capture')][ValidateSet('UMDF','KMDF')][string]$Transport,
   [Parameter(Mandatory,ParameterSetName='Test')][switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
@@ -21,6 +21,18 @@ function Get-ProbePackageInfo([string]$kind) {
   }
   return @{ Name='nekodrop-mtl-probe'; Source='kdriver\probe'; Build='build\kdriver-probe\package'
     Binary='sys'; Policy='/kp'; Service='nekodrop-mtl-probe' }
+}
+
+# Older capture commands supplied just the signed KMDF package directory.
+function Get-CaptureTransport([string]$requested, [string]$package) {
+  if ($requested) { return $requested }
+  if (!$package) { return 'UMDF' }
+  $kinds = @('UMDF','KMDF' | Where-Object {
+    $info = Get-ProbePackageInfo $_
+    Test-Path -LiteralPath (Join-Path $package ($info.Name + '.inf')) -PathType Leaf
+  })
+  if ($kinds.Count -ne 1) { throw 'Expected a single diagnostic INF in the supplied package directory' }
+  return $kinds[0]
 }
 
 function Get-OnlyPresentInstance([object[]]$devices = @(Get-PnpDevice -PresentOnly)) {
@@ -46,9 +58,12 @@ function Test-FreshReport([string]$text, [long]$start) {
   return [long]::TryParse($Matches[1], [ref]$time) -and $time -ge $start -and $time -le [DateTime]::UtcNow.ToFileTimeUtc()
 }
 if ($SelfTest) {
+  if ((Get-CaptureTransport '' '') -ne 'UMDF') { throw 'Expected UMDF as the capture default' }
   foreach ($kind in 'UMDF','KMDF') {
     $info = Get-ProbePackageInfo $kind
     $src = Join-Path (Join-Path $repo $info.Source) ($info.Name + '.inf')
+    if ((Get-CaptureTransport '' (Split-Path $src)) -ne $kind -or
+        (Get-CaptureTransport $kind '') -ne $kind) { throw "$kind transport selection mismatch" }
     $inf = Get-Content -Raw -LiteralPath $src
     if (!$inf.Contains($info.Name + '.' + $info.Binary) -or !$inf.Contains($info.Name + '.cat')) {
       throw "$kind diagnostic package metadata mismatch"
@@ -147,6 +162,7 @@ function Confirm-PackageMember($catalog, $file, $policy) {
 if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Approved capture requires a local elevated console.' }
 function Invoke-ApprovedCapture {
+$Transport = Get-CaptureTransport $Transport $ProbePackage
 $present = Get-OnlyPresentInstance
 $id = $present.InstanceId
 $baseline = Get-Binding $id

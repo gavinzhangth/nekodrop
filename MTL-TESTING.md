@@ -90,6 +90,15 @@ OEM INF 的 Reg_Common_WPP_14 为 WifiDriverIHVSession 配置了 43 个 Enabled 
 - 用替代 SignTool 和证书操作的模拟环境验证了打包脚本的三个分支：一次性私钥成功和签名失败时均进入删除步骤，指定已有证书时保留密钥。真实签名与授信待机主决定。
 - 用 Windows PnP 查询确认首个 HardwareId 精确匹配，UMDF 属性当前为 Empty。`--identify-mtl` 找到物理实例，报告暂无已保存的 D0 记录。活动驱动为 Intel 24.70.0.3 / Netwtw14 / oem399.inf。真实 CSR、绑定、还卡及 WLAN 重连均待实测。
 
+## 2026-11-30 对照发行版的代码复核
+
+以本地 fork 主线 `4b8e81e` 为基准，对照适配指南、打包清单和运行入口。服务通过 UMDF 代理启动 Intel 后端，`CardCatalog.MatchActive` 和 `IwxDevice::identify` 均拒绝日常接管 MA。B0/GF 的固件前缀、MLD 监听和队列已有离线覆盖。独立的 KMDF 探测包用于此前要求的内核只读诊断，未接入普通服务。[适配指南](docs/ADDING-A-CARD.md) · [运行架构](docs/HOW-IT-WORKS.zh-CN.md)
+
+- 旧测试按 256 字节校验 PNVM 地址表，实际分配段按 512 字节计算。改为共用固件 ABI 的 64 项地址结构。离线检查验证第 64 项可写入、长度短一个字节时拒绝复制、第 65 个分片在解析阶段被拒绝。[Linux v6.10 地址表上限](https://github.com/torvalds/linux/blob/v6.10/drivers/net/wireless/intel/iwlwifi/iwl-trans.h#L436)
+- 修复前重放合成的 `rev=0x441, rf=0x300007a3`，程序输出 `rfStep=0` 和 `cdb=0`。修复后输出 `rfStep=7, dash=a, flavor=3, cdb=1, jacket=1`，状态仍为 `needs-crf`。意外 MAC 配合有效 RFID 时也保留可读字段，两种情况均不授予固件配置。
+- Intel 后端通过 359 项离线检查。普通 UMDF、UMDF 诊断、WiFiCx 和 KMDF 诊断四种构建通过。服务目录自测报告 25 个配置，其中 23 个允许接管。安装、报告和恢复脚本分别通过模拟自测。
+- 采集脚本在没有指定包时默认选 UMDF，仅传入旧 KMDF 包目录时仍选 KMDF，空目录和同时含两种诊断 INF 的目录均被拒绝。本轮未执行实机采集。
+
 ### 后续实机验收顺序
 
 1. 先核对离线恢复文件及包身份。只读确认原始 CSR_HW_REV、CSR_HW_RF_ID、PCI/subsystem，记录值与候选镜像。A0、未知组合或全一读数在此停止。
