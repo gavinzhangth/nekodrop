@@ -272,7 +272,8 @@ private:
   bool start_hw();
   void mask_interrupts();
   void nic_config();
-  bool load_firmware(std::string &error);
+  bool boot_to_alive(std::string &error);
+  bool apply_platform_nvm(std::string &error);
   bool load_pnvm();
   bool run_init_sequence(std::string &error);
   void set_ltr();
@@ -378,7 +379,6 @@ private:
   std::vector<DmaBuf> _pnvm_buffers;
   std::vector<PnvmSection> _pnvm_sections;
   std::vector<uint8_t> _pnvm_raw;
-  std::array<uint32_t, 3> _sku_id{};
   bool _pnvm_done = false;
   bool _pnvm_ok = false;
   bool _use_mld = false;
@@ -412,14 +412,14 @@ private:
   std::vector<DmaBuf> _cmd_big; /* per slot, for commands over 316 bytes */
 
   /* Notifications the bring-up waits for */
-  bool _alive_seen = false, _alive_ok = false, _init_complete = false;
+  FwAlive _alive;
+  bool _alive_seen = false, _init_complete = false;
   int _trace_packets = 0; /* packets still to log during the init handshake */
   /* #39/#43 diagnostics: notification IDs nothing handled (each logged once,
    * at most 32), and Block Ack notifications naming no queue of ours. */
   std::vector<uint32_t> _unhandled_notifs;
   unsigned _ba_foreign_logged = 0;
   static constexpr uint32_t kPrphScratchImrDebugEn = 1u << 1; /* IWX_PRPH_SCRATCH_IMR_DEBUG_EN */
-  uint32_t _lmac_error_table = 0, _lmac2_error_table = 0, _umac_error_table = 0;
 
   /* NVM */
   uint8_t _nvm_tx_ant = 0, _nvm_rx_ant = 0;

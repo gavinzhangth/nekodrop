@@ -11,9 +11,12 @@
 #include <vector>
 
 struct FwSection {
-  uint32_t devoff = 0;
   const uint8_t *data = nullptr;
   size_t len = 0;
+};
+
+struct FwRuntimeImage {
+  std::vector<FwSection> lmac, umac, paging;
 };
 
 struct FwCmdVersion {
@@ -28,7 +31,7 @@ struct Firmware {
   Firmware &operator=(Firmware &&) = default;
   std::vector<uint8_t> raw;
   std::string version;
-  std::vector<FwSection> regular; /* LMAC, separator, UMAC, separator, paging */
+  FwRuntimeImage regular;
   uint32_t phy_config = 0;
   uint32_t calib_event_trigger = 0, calib_flow_trigger = 0;
   uint8_t ucode_api[16] = {};  /* bit per IWX_UCODE_TLV_API_* */
@@ -67,5 +70,6 @@ struct FwAlive {
   uint16_t status = 0;
   std::array<uint32_t, 3> sku{};
   uint32_t lmac_error = 0, lmac2_error = 0, umac_error = 0;
+  const PnvmSection *find_pnvm(const std::vector<PnvmSection> &sections) const;
 };
 bool decode_alive(uint8_t notif_ver, const uint8_t *payload, size_t len, FwAlive &alive);

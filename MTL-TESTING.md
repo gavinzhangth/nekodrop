@@ -27,7 +27,7 @@
 
 合成 ALIVE v4/v5/v6 测试验证 status、SKU 位置、UMAC 调试指针和错误长度。两个 MA 镜像均报告 ALIVE v6；真实通知尚未取得。设备路径记录实际版本、长度、status、SKU 及 PNVM 返回状态，固件拒绝与等待超时可以分别定位。
 
-Windows 版 `winawdl_radio.exe --identify-mtl` 通过 SetupAPI 查找在线 MA 设备并显示其最后一次 Windows D0 探测记录。原厂驱动在线时可以执行。此次在 Dell 上正确返回物理设备和缺少记录（退出码 1）。只有单独批准的内核探测包才会产生新读数。退出码 0 表示已读到历史记录，是否有可用候选要看记录内的 status 和 offlineApi。
+Windows 版 `winawdl_radio.exe --identify-mtl` 通过 SetupAPI 查找在线 MA 设备并显示其最后一次 Windows D0 探测记录。原厂驱动在线时可以执行。首次在 Dell 上找到物理设备，当时还没有记录（退出码 1）。UMDF 或 KMDF 专用探测包取得设备后可生成新采样。退出码 0 表示已读到历史记录，固件候选见记录内的 status 和 offlineApi。
 
 ## PHY 接口
 
@@ -110,6 +110,29 @@ OEM INF 的 Reg_Common_WPP_14 为 WifiDriverIHVSession 配置了 43 个 Enabled 
 | 原厂恢复 | 同一 PCI 实例恢复 Intel 24.70.0.3 / Netwtw14 / oem399.inf，PnP Started。两个原厂扩展 oem400.inf、oem402.inf 均在。 |
 | 联网 | 切换前后 AX211 链路均为 Up，IPv4 为 Internet，DNS 解析成功。GitHub HTTPS 与 Windows 联网检测端点均返回 200。 |
 | 包与信任清理 | DriverStore 查询到 0 个诊断包。此次证书在 LocalMachine Root、TrustedPublisher 和 CurrentUser My 中均无残留。Secure Boot 为开启。 |
+
+## 2026-11-30 固件装载与平台数据回归
+
+使用上次 D0 实测值 `7e40 / 441 / 2010d000` 重放选型，校验固定版本固件及 PNVM 的 SHA-256。测试调用 Intel 后端实际使用的分段复制与地址表填充函数，缓冲区使用普通进程内存，设备地址由测试提供。
+
+| 发布镜像 | LMAC 段 | UMAC 段 | 分页段 | IML 字节 |
+|---|---:|---:|---:|---:|
+| 83.d24e06ed.0 | 15 | 16 | 27 | 13,944 |
+| 89.a67023b2.0 | 15 | 17 | 26 | 13,944 |
+
+两份镜像都逐段比对了复制内容、表内 64 位地址、未用槽及 IML 内容。分隔符错序和重复、空段、单表第 65 段、长度不足、零地址、未对齐和地址范围溢出均被拒绝。旧逻辑会在额外的分页分隔符处停止计数并忽略尾段，现在解析文件时即报告错误。
+
+用合成的 ALIVE v6 通知重放原厂 PNVM 的四组候选 SKU，每组均精确选中两个分片并逐字节核对。未知 SKU、全零 SKU、固件返回失败和截短通知均无法选中 PNVM。截短通知还会清除上次解码的 SKU 和诊断指针。本机实际 SKU 仍需固件在设备上返回。
+
+MSVC 运行 `scripts/build-radio.ps1 -TestMeteorLake` 共 381 项通过，WiFiCx 共享后端通过 WDK 构建。服务自测为 25 个配置、23 个 active，恢复、报告和只读探测事务模拟自测通过。可选 clang-cl 在本机项目工具链路径中缺失，本轮只记录 MSVC 结果。
+
+本机只读查询时 Intel `oem399.inf` 处于 Up，VBS 状态为 2，Windows 报告支持 DMA 保护，原厂栈的 `DEVPKEY_Device_DmaRemappingPolicy` 命名查询返回 Empty。该属性描述当前设备栈的重映射策略，无法给出实验缓冲区的设备逻辑地址。本轮没有再次换驱动或发起设备 DMA。[Microsoft 设备属性说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/devpkey-device-dmaremappingpolicy)
+
+还卡后的 PnP 记录与上次保存在本机的原始收据完全一致。单独检查当前提权测试进程的令牌，未分配 `SeLockMemoryPrivilege`。本轮使用主机内存验证装载逻辑；锁页分配和设备读取属于后续实机测试。
+
+### 11 月 30 日批量测试
+
+固定版 winawdl 和应用项目补丁的引擎各通过同一组 84 项测试。两个独立的 Windows 引擎进程在 IPv6 回环上取消了一次待确认请求，双方确认取消后接收目录为空。随后在同一会话中按 A→B、B→A、A→B 传输，每次包含一个 95 MiB 文件和一个空文件。三次接收的文件名、大小与 SHA-256 均通过校验。原生 AWDL 守护进程在独立的模拟无线电管道上发送动作帧、识别回放对端，脱敏模式隐藏了对端标识。AX211 与苹果设备之间的无线传输仍待实机验证。
 
 ### 后续实机验收顺序
 

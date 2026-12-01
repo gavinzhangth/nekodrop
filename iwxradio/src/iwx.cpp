@@ -18,6 +18,7 @@
 #include <intrin.h>
 
 #include "iwxreg.h"
+#include "fw_dma.h"
 #include "iwx_channel.h"
 #include "iwx_mpdu.h"
 #include "pnvm_dma.h"
@@ -248,7 +249,8 @@ bool IwxDevice::alloc_rings(std::string &error) {
   const size_t bc_tbl_size = bz() ? sizeof(iwx_bz_bc_tbl)
                                   : std::max(sizeof(iwx_agn_scd_bc_tbl), sizeof(iwx_gen3_bc_tbl));
   std::vector<size_t> need;
-  for (const auto &sec : _fw.regular) need.push_back(pages_of(sec.len));
+  for (const auto *group : {&_fw.regular.lmac, &_fw.regular.umac, &_fw.regular.paging})
+    for (const auto &sec : *group) need.push_back(pages_of(sec.len));
   need.push_back(pages_of(_fw.iml_len));
   need.push_back(pages_of(cmd_count * sizeof(iwx_tfh_tfd)));
   need.push_back(pages_of(tx_count * sizeof(iwx_tfh_tfd)));
@@ -623,7 +625,7 @@ void IwxDevice::set_ltr() {
 /* iwx_start_fw + iwx_ctxt_info_init + iwx_load_firmware, waiting for ALIVE
  * by polling instead of sleeping on the interrupt. */
 
-bool IwxDevice::load_firmware(std::string &error) {
+bool IwxDevice::boot_to_alive(std::string &error) {
   if (!prepare_card_hw()) {
     error = "card not ready before firmware load";
     return false;
@@ -669,48 +671,19 @@ bool IwxDevice::load_firmware(std::string &error) {
     std::memset(ci, 0, sizeof(*ci));
     dram = &ci->dram;
   }
-  const auto &secs = _fw.regular;
-  const auto count_until_sep = [&](size_t start) {
-    size_t n = 0;
-    while (start < secs.size() && secs[start].devoff != IWX_CPU1_CPU2_SEPARATOR_SECTION &&
-           secs[start].devoff != IWX_PAGING_SEPARATOR_SECTION) {
-      start++;
-      n++;
-    }
-    return n;
-  };
-  const size_t lmac = count_until_sep(0);
-  const size_t umac = count_until_sep(lmac + 1);
-  const size_t paging = count_until_sep(lmac + umac + 2);
-  if (lmac > nitems(dram->lmac_img) || umac > nitems(dram->umac_img) ||
-      paging > nitems(dram->virtual_img)) {
-    error = "firmware has more sections than the context info holds";
-    return false;
-  }
-  const auto place = [&](const FwSection &sec, uint64_t &slot) {
-    DmaBuf b = _dma.alloc(sec.len, 4096);
-    if (!b) return false;
-    std::memcpy(b.va, sec.data, sec.len);
-    slot = htole64(b.pa);
-    _fw_sections.push_back(b);
-    return true;
-  };
-  bool placed = true;
-  for (size_t i = 0; placed && i < lmac; i++) placed = place(secs[i], dram->lmac_img[i]);
-  for (size_t i = 0; placed && i < umac; i++) placed = place(secs[lmac + 1 + i], dram->umac_img[i]);
-  for (size_t i = 0; placed && i < paging; i++)
-    placed = place(secs[lmac + umac + 2 + i], dram->virtual_img[i]);
+  const auto &image = _fw.regular;
+  const auto allocate = [&](size_t size, size_t align) { return _dma.alloc(size, align); };
+  bool placed = stage_fw_image(image, *dram, _fw_sections, allocate);
   if (gen3() && placed) {
     if (!_fw.iml || !_fw.iml_len) {
       error = "the AX210-family firmware has no image loader (IML)";
       return false;
     }
-    _iml_buf = _dma.alloc(_fw.iml_len, 4096);
+    _iml_buf = stage_fw_section({_fw.iml, _fw.iml_len}, allocate);
     placed = static_cast<bool>(_iml_buf);
-    if (placed) std::memcpy(_iml_buf.va, _fw.iml, _fw.iml_len);
   }
   if (!placed) {
-    error = "out of DMA memory for the firmware image";
+    error = "out of DMA memory for the firmware image or invalid DMA buffer";
     return false;
   }
   /* The PNVM section is chosen after ALIVE (by the SKU the firmware reports),
@@ -730,8 +703,8 @@ bool IwxDevice::load_firmware(std::string &error) {
   }
   _dma.trim();
   _log("DMA: " + std::to_string(_dma.pages_used()) + " pages in use, the rest returned");
-  _log("firmware " + _fw.version + ": " + std::to_string(lmac) + " LMAC, " +
-       std::to_string(umac) + " UMAC, " + std::to_string(paging) + " paging sections");
+  _log("firmware " + _fw.version + ": " + std::to_string(image.lmac.size()) + " LMAC, " +
+       std::to_string(image.umac.size()) + " UMAC, " + std::to_string(image.paging.size()) + " paging sections");
 
   if (gen3()) {
     /* iwx_ctxt_info_gen3_init */
@@ -794,7 +767,8 @@ bool IwxDevice::load_firmware(std::string &error) {
     }
   }
 
-  _alive_seen = _alive_ok = false;
+  _alive_seen = false;
+  _alive = {};
   if (gen3()) {
     wr(IWX_CSR_CTXT_INFO_ADDR, static_cast<uint32_t>(_ctxt_info.pa));
     wr(IWX_CSR_CTXT_INFO_ADDR + 4, static_cast<uint32_t>(_ctxt_info.pa >> 32));
@@ -903,11 +877,15 @@ bool IwxDevice::load_firmware(std::string &error) {
     error = "ALIVE interrupt seen but no ALIVE notification arrived";
     return false;
   }
-  if (!_alive_ok) {
+  if (_alive.status != IWX_ALIVE_STATUS_OK) {
     error = "the firmware reported a failed ALIVE";
     return false;
   }
   _log("firmware alive");
+  return true;
+}
+
+bool IwxDevice::apply_platform_nvm(std::string &error) {
   if (gen3() && !load_pnvm()) {
     error = "the firmware did not take its platform NVM (PNVM)";
     return false;
@@ -940,22 +918,20 @@ bool IwxDevice::load_firmware(std::string &error) {
  * doorbell, and the firmware answers PNVM_INIT_COMPLETE. */
 bool IwxDevice::load_pnvm() {
   const bool fragmented = _fw.has_capa(IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG);
-  if (_sku_id == std::array<uint32_t, 3>{}) {
+  if (_alive.sku == std::array<uint32_t, 3>{}) {
     if (ma::matches(_proxy.device())) { _log("PNVM: ALIVE has no SKU"); return false; }
     return true;
   }
-  const auto it = std::find_if(_pnvm_sections.begin(), _pnvm_sections.end(),
-                               [&](const PnvmSection &s) { return s.sku == _sku_id; });
-  if (it != _pnvm_sections.end()) {
-    if (!stage_pnvm(*it, _pnvm_raw, fragmented, _pnvm_buffers, _pnvm_map)) {
+  if (const auto *section = _alive.find_pnvm(_pnvm_sections)) {
+    if (!stage_pnvm(*section, _pnvm_raw, fragmented, _pnvm_buffers, _pnvm_map)) {
       _log("PNVM: cannot stage the selected SKU");
       return false;
     }
     auto &cfg = reinterpret_cast<iwx_prph_scratch *>(_prph_scratch.va)->ctrl_cfg.pnvm_cfg;
     cfg.pnvm_base_addr = htole64(fragmented ? _pnvm_map.pa : _pnvm_buffers.front().pa);
-    cfg.pnvm_size = htole32(static_cast<uint32_t>(it->size));
-    _log("PNVM: " + std::to_string(it->size) + " bytes for this SKU (" +
-         std::to_string(it->chunks.size()) + " chunks)");
+    cfg.pnvm_size = htole32(static_cast<uint32_t>(section->size));
+    _log("PNVM: " + std::to_string(section->size) + " bytes for this SKU (" +
+         std::to_string(section->chunks.size()) + " chunks)");
   } else if (ma::matches(_proxy.device())) {
     _log("PNVM: no hardware/SKU match for required image");
     return false;
@@ -1131,7 +1107,7 @@ bool IwxDevice::open(const Options &options, std::string &error) {
     error = "hardware start failed";
     return false;
   }
-  if (!load_firmware(error)) {
+  if (!boot_to_alive(error) || !apply_platform_nvm(error)) {
     dump_error_tables();
     stop();
     return false;
@@ -2960,21 +2936,15 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
     break;
   case IWX_ALIVE: {
     const auto ver = _fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE);
-    FwAlive alive;
-    bool valid = decode_alive(ver, payload, plen, alive);
+    bool valid = decode_alive(ver, payload, plen, _alive);
     // Existing radios also use the v5 prefix of longer notifications.
     if (!valid && !ma::matches(_proxy.device())) {
       const size_t prefix_len = std::min(plen, sizeof(iwx_alive_resp_v5));
-      valid = decode_alive(IWX_FW_CMD_VER_UNKNOWN, payload, prefix_len, alive);
+      valid = decode_alive(IWX_FW_CMD_VER_UNKNOWN, payload, prefix_len, _alive);
     }
-    _alive_ok = valid && alive.status == IWX_ALIVE_STATUS_OK;
-    _sku_id = alive.sku;
-    _lmac_error_table = alive.lmac_error;
-    _lmac2_error_table = alive.lmac2_error;
-    _umac_error_table = alive.umac_error;
     _log("ALIVE: version " + std::to_string(ver) + ", bytes " + std::to_string(plen) +
-         (valid ? ", status " + hex(alive.status) + ", SKU " + hex(_sku_id[0]) + "/" +
-                  hex(_sku_id[1]) + "/" + hex(_sku_id[2]) : ", invalid layout"));
+         (valid ? ", status " + hex(_alive.status) + ", SKU " + hex(_alive.sku[0]) + "/" +
+                  hex(_alive.sku[1]) + "/" + hex(_alive.sku[2]) : ", invalid layout"));
     _alive_seen = true;
     break;
   }
@@ -3331,19 +3301,19 @@ void IwxDevice::dump_error_tables() {
            " " + hex(t[2]) + " " + hex(t[3]) + ")");
     }
   };
-  dump_lmac("LMAC", _lmac_error_table);
-  if (_lmac2_error_table >= min_tbl && _lmac2_error_table != _lmac_error_table)
-    dump_lmac("LMAC1", _lmac2_error_table);
-  if (_umac_error_table >= min_tbl) {
+  dump_lmac("LMAC", _alive.lmac_error);
+  if (_alive.lmac2_error >= min_tbl && _alive.lmac2_error != _alive.lmac_error)
+    dump_lmac("LMAC1", _alive.lmac2_error);
+  if (_alive.umac_error >= min_tbl) {
     uint32_t t[15] = {};
-    if (!read_mem(_umac_error_table, t, 15)) {
-      _log("UMAC error log unreadable (read_mem failed at " + hex(_umac_error_table) + ")");
+    if (!read_mem(_alive.umac_error, t, 15)) {
+      _log("UMAC error log unreadable (read_mem failed at " + hex(_alive.umac_error) + ")");
     } else if (t[0]) {
       _log("UMAC error " + hex(t[1]) + " " + error_name(t[1]) + ": blink1 " + hex(t[2]) +
            " blink2 " + hex(t[3]) + " ilink1 " + hex(t[4]) + " ilink2 " + hex(t[5]) + " data1 " +
            hex(t[6]) + " data2 " + hex(t[7]) + " data3 " + hex(t[8]) + " cmd_header " + hex(t[13]));
     } else {
-      _log("UMAC error log valid=0 (at " + hex(_umac_error_table) + ", raw " + hex(t[1]) + " " +
+      _log("UMAC error log valid=0 (at " + hex(_alive.umac_error) + ", raw " + hex(t[1]) + " " +
            hex(t[2]) + " " + hex(t[3]) + ")");
     }
   }

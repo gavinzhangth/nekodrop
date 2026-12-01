@@ -4,6 +4,7 @@
  * and command versions the bring-up expects, and the radio backend contract
  * (tests/radio_backend_test.h).
  * Usage: iwx_selftest <firmware dir> */
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -192,19 +193,13 @@ int main(int argc, char **argv) {
         std::printf("FAIL %s: expected legacy TX queue command\n", name);
         failures++;
       }
-      size_t lmac = 0, umac = 0, paging = 0, seps = 0;
-      for (const auto &s : fw.regular) {
-        if (s.devoff == IWX_CPU1_CPU2_SEPARATOR_SECTION || s.devoff == IWX_PAGING_SEPARATOR_SECTION)
-          seps++;
-        else if (seps == 0) lmac++;
-        else if (seps == 1) umac++;
-        else paging++;
-      }
       size_t largest = 0;
-      for (const auto &s : fw.regular) largest = s.len > largest ? s.len : largest;
+      for (const auto *group : {&fw.regular.lmac, &fw.regular.umac, &fw.regular.paging})
+        for (const auto &s : *group) largest = std::max(largest, s.len);
       std::printf("ok   %s: version %s, %zu LMAC / %zu UMAC / %zu paging sections, largest %zu "
                   "bytes, phy_config 0x%x\n",
-                  name, fw.version.c_str(), lmac, umac, paging, largest, fw.phy_config);
+                  name, fw.version.c_str(), fw.regular.lmac.size(), fw.regular.umac.size(),
+                  fw.regular.paging.size(), largest, fw.phy_config);
       std::printf("     cmd versions: TX_CMD %u, PHY_CONTEXT %u, ADD_STA %u, SCAN_REQ_UMAC %u, "
                   "MAC_CONTEXT %u; DQA %d, LAR %d, CDB %d, UHB %d, NVM_INFO_v4 %d\n",
                   fw.cmd_version(IWX_LONG_GROUP, IWX_TX_CMD),

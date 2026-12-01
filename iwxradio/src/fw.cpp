@@ -96,6 +96,8 @@ bool Firmware::parse(std::vector<uint8_t> bytes, std::string &error) {
 }
 
 bool decode_alive(uint8_t notif_ver, const uint8_t *payload, size_t len, FwAlive &alive) {
+  alive = {};
+  if (!payload) return false;
   /* v6/v7 append IMR_ALIVE_INFO_API_S_VER_1 (u64 base, u32 size, u32 enabled)
    * to v5. Legacy images may omit the notification version from their table. */
   const size_t v4 = sizeof(iwx_alive_resp_v4), v5 = sizeof(iwx_alive_resp_v5);
@@ -116,10 +118,16 @@ bool decode_alive(uint8_t notif_ver, const uint8_t *payload, size_t len, FwAlive
   alive.lmac_error = le32toh(prefix.lmac_data[0].dbg_ptrs.error_event_table_ptr);
   alive.lmac2_error = le32toh(prefix.lmac_data[1].dbg_ptrs.error_event_table_ptr);
   alive.umac_error = le32toh(prefix.umac_data.dbg_ptrs.error_info_addr);
-  alive.sku = {};
   static_assert(offsetof(iwx_alive_resp_v5, sku_id) == sizeof(prefix));
   if (len >= v5) std::memcpy(alive.sku.data(), payload + v4, sizeof(iwx_sku_id));
   return true;
+}
+
+const PnvmSection *FwAlive::find_pnvm(const std::vector<PnvmSection> &sections) const {
+  if (status != IWX_ALIVE_STATUS_OK || sku == std::array<uint32_t, 3>{}) return nullptr;
+  for (const auto &section : sections)
+    if (section.sku == sku) return &section;
+  return nullptr;
 }
 
 bool Firmware::parse_image(std::string &error) {
@@ -135,19 +143,37 @@ bool Firmware::parse_image(std::string &error) {
   version = version_string(IWX_UCODE_MAJOR(le32toh(hdr->ver)), IWX_UCODE_MINOR(le32toh(hdr->ver)),
                            IWX_UCODE_API(le32toh(hdr->ver)));
   size_t pos = sizeof(*hdr);
+  auto *group = &regular.lmac;
   while (pos < raw.size()) {
     const uint8_t *data;
     size_t tlv_len;
     uint32_t type;
     if (!next_tlv(raw, pos, type, data, tlv_len, error)) return false;
     switch (type) {
-    case IWX_UCODE_TLV_SEC_RT:
+    case IWX_UCODE_TLV_SEC_RT: {
       if (tlv_len < 4) {
         error = "short firmware section";
         return false;
       }
-      regular.push_back({u32_at(data), data + 4, tlv_len - 4});
+      const uint32_t offset = u32_at(data);
+      if (offset == IWX_CPU1_CPU2_SEPARATOR_SECTION || offset == IWX_PAGING_SEPARATOR_SECTION) {
+        if (offset == IWX_CPU1_CPU2_SEPARATOR_SECTION && group == &regular.lmac)
+          group = &regular.umac;
+        else if (offset == IWX_PAGING_SEPARATOR_SECTION && group == &regular.umac)
+          group = &regular.paging;
+        else {
+          error = "firmware runtime section separators out of order";
+          return false;
+        }
+      } else {
+        if (tlv_len == 4 || group->size() >= IWX_MAX_DRAM_ENTRY) {
+          error = tlv_len == 4 ? "empty runtime firmware section" : "too many sections for firmware DRAM table";
+          return false;
+        }
+        group->push_back({data + 4, tlv_len - 4});
+      }
       break;
+    }
     case IWX_UCODE_TLV_PHY_SKU:
       if (tlv_len == 4) phy_config = u32_at(data);
       break;
@@ -198,7 +224,7 @@ bool Firmware::parse_image(std::string &error) {
       break;
     }
   }
-  if (regular.empty()) {
+  if (regular.lmac.empty()) {
     error = "firmware has no runtime image";
     return false;
   }

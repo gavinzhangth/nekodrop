@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <strsafe.h>
 #include "../src/ma_probe_record.h"
+#include "../src/fw_dma.h"
 #include "../src/pnvm_dma.h"
 #include "../src/tx_queue.h"
 #include "../src/iwx_channel.h"
@@ -242,8 +243,41 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
   tlv(broken, 0x1234, {1});
   broken.pop_back();
   check(!fw.parse(broken, error), "TLV truncated alignment rejected");
-  check(fw.regular.size() == 1 && fw.regular[0].data[0] == 42, "failed reload preserves previous firmware");
-  check(fw.parse(image, error) && fw.regular.size() == 1, "firmware reload replaces all section views");
+  check(fw.regular.lmac.size() == 1 && fw.regular.lmac[0].data[0] == 42, "failed reload preserves previous firmware");
+  check(fw.parse(image, error) && fw.regular.lmac.size() == 1 && fw.regular.umac.empty() &&
+        fw.regular.paging.empty(), "firmware reload replaces all section views");
+  const std::vector<uint8_t> cpu_sep{0xcc,0xcc,0xff,0xff}, paging_sep{0xbb,0xbb,0xaa,0xaa};
+  broken = image;
+  tlv(broken, IWX_UCODE_TLV_SEC_RT, paging_sep);
+  check(!fw.parse(broken, error), "paging separator before CPU separator rejected");
+  broken = image;
+  tlv(broken, IWX_UCODE_TLV_SEC_RT, cpu_sep);
+  tlv(broken, IWX_UCODE_TLV_SEC_RT, {0,0,0,0, 43});
+  tlv(broken, IWX_UCODE_TLV_SEC_RT, paging_sep);
+  tlv(broken, IWX_UCODE_TLV_SEC_RT, {0,0,0,0, 44});
+  tlv(broken, IWX_UCODE_TLV_SEC_RT, paging_sep);
+  tlv(broken, IWX_UCODE_TLV_SEC_RT, {0,0,0,0, 45});
+  check(!fw.parse(broken, error), "extra separator cannot hide trailing firmware sections");
+  broken = image;
+  tlv(broken, IWX_UCODE_TLV_SEC_RT, {0,0,0,0});
+  check(!fw.parse(broken, error), "zero-length runtime payload rejected before DMA");
+  broken = image;
+  for (unsigned i = 1; i < IWX_MAX_DRAM_ENTRY; ++i) tlv(broken, IWX_UCODE_TLV_SEC_RT, {0,0,0,0, 42});
+  check(fw.parse(broken, error) && fw.regular.lmac.size() == 64, "full LMAC address table accepted");
+  tlv(broken, IWX_UCODE_TLV_SEC_RT, {0,0,0,0, 43});
+  check(!fw.parse(broken, error) && fw.regular.lmac.size() == 64, "oversize LMAC table rejected before replacing image");
+  {
+    std::vector<uint8_t> payload(4097, 42), dest(4097, 0);
+    FwRuntimeImage one;
+    one.lmac.push_back({payload.data(), payload.size()});
+    for (uint64_t addr : {uint64_t(0), uint64_t(0x100000001ull), UINT64_MAX - 4095}) {
+      iwx_context_info_dram dram{};
+      std::vector<DmaBuf> held;
+      const auto invalid = [&](size_t, size_t) { return DmaBuf{dest.data(), addr, dest.size()}; };
+      check(!stage_fw_image(one, dram, held, invalid) && held.empty() && !dram.lmac_img[0] && !dest[0],
+            "zero, unaligned or wrapping DMA address rejected before copying");
+    }
+  }
 
   std::vector<uint8_t> bytes;
   tlv(bytes, IWX_UCODE_TLV_PNVM_SKU, {1,0,0,0, 2,0,0,0, 3,0,0,0});
@@ -327,9 +361,13 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
   for (const auto api : {83, 89}) {
     const std::string path = std::string(dir) + "/iwlwifi-ma-b0-gf-a0-" + std::to_string(api) + ".ucode";
     if (!fw.load(path, error)) { check(false, error.c_str()); continue; }
-    std::printf("     %s: %zu section records, IML %zu bytes\n", fw.version.c_str(), fw.regular.size(), fw.iml_len);
+    const auto &runtime = fw.regular;
+    std::printf("     %s: LMAC %zu, UMAC %zu, paging %zu, IML %zu bytes\n", fw.version.c_str(),
+                runtime.lmac.size(), runtime.umac.size(), runtime.paging.size(), fw.iml_len);
     check(fw.has_ma_listener_api() == (api == 89), "MA listener checks the MAC, link, station, PHY and queue ABI");
-    check(fw.version.rfind(std::to_string(api) + ".", 0) == 0 && fw.regular.size() == 60 && fw.iml_len &&
+    check(fw.version.rfind(std::to_string(api) + ".", 0) == 0 && runtime.lmac.size() == 15 &&
+          runtime.umac.size() == (api == 89 ? 17 : 16) && runtime.paging.size() == (api == 89 ? 26 : 27) &&
+          fw.iml_len == 13944 &&
           fw.has_capa(IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT) && fw.has_capa(IWX_UCODE_TLV_CAPA_FRAGMENTED_PNVM_IMG) &&
           fw.has_capa(129) == (api == 89) &&
           queue_config_api(fw) == QueueConfigApi::V3 && fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE) == 6 &&
@@ -337,16 +375,85 @@ inline int mtl_tests(const char *dir, const char *legacy_dir) {
           fw.cmd_version(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD) == 2 &&
           fw.cmd_version(IWX_MAC_CONF_GROUP, 8) == 2 &&
           fw.cmd_version(IWX_LONG_GROUP, IWX_MAC_CONTEXT_CMD) == IWX_FW_CMD_VER_UNKNOWN, path.c_str());
+    // Use the shipping staging function with host memory and synthetic device
+    // addresses above 4 GiB. No physical pages or device handles are needed.
+    std::vector<std::vector<uint8_t>> memory;
+    std::vector<DmaBuf> held;
+    iwx_context_info_dram dram{};
+    uint64_t next_address = 0x100001000ull;
+    const auto allocate = [&](size_t size, size_t alignment) -> DmaBuf {
+      if (alignment != 4096 || !size) return {};
+      memory.emplace_back(size);
+      const auto address = next_address;
+      next_address += (size + 4095) & ~uint64_t(4095);
+      return {memory.back().data(), address, size};
+    };
+    const bool staged = stage_fw_image(runtime, dram, held, allocate);
+    size_t idx = 0;
+    const auto verify = [&](const std::vector<FwSection> &sections, const uint64_t (&slots)[IWX_MAX_DRAM_ENTRY]) {
+      for (size_t i = 0; i < sections.size(); ++i, ++idx) {
+        if (idx >= held.size() || slots[i] != held[idx].pa || slots[i] <= UINT32_MAX ||
+            held[idx].size != sections[i].len || std::memcmp(held[idx].va, sections[i].data, sections[i].len))
+          return false;
+      }
+      return std::all_of(slots + sections.size(), slots + IWX_MAX_DRAM_ENTRY, [](uint64_t addr) { return addr == 0; });
+    };
+    check(staged && verify(runtime.lmac, dram.lmac_img) && verify(runtime.umac, dram.umac_img) &&
+          verify(runtime.paging, dram.virtual_img) && idx == held.size(),
+          "real MA image staged byte-for-byte in all three 64-bit address tables");
+    const auto loader = stage_fw_section({fw.iml, fw.iml_len}, allocate);
+    check(loader && loader.pa > UINT32_MAX && loader.size == fw.iml_len &&
+          !std::memcmp(loader.va, fw.iml, fw.iml_len), "real MA image loader staged byte-for-byte");
+    iwx_context_info_dram partial{};
+    held.clear();
+    const bool accepted = stage_fw_image(runtime, partial, held, [&](size_t size, size_t align) {
+      auto b = allocate(size, align);
+      if (held.size() == runtime.lmac.size()) --b.size;
+      return b;
+    });
+    check(!accepted && held.size() == runtime.lmac.size() && !partial.umac_img[0] && !partial.virtual_img[0],
+          "short UMAC allocation stops staging before publishing its address");
   }
-  const std::string path = std::string(dir) + "/iwlwifi-ma-b0-gf-a0.pnvm";
-  ok = plat_read_file(path, bytes, error) && parse_pnvm(bytes, 0x44, 0x10d, sections, error) &&
+  // Replay the Dell's captured CSR pair through the actual card selector.
+  const auto dell = cards::select(0x7e40, 0x441, 0x2010d000);
+  const auto variant = ma::identify(0x7e40, 0x441, 0x2010d000);
+  const std::string path = std::string(dir) + "/" + dell.pnvm;
+  ok = !dell.known && dell.firmware == "iwlwifi-ma-b0-gf-a0-89.ucode" &&
+       plat_read_file(path, bytes, error) && parse_pnvm(bytes, variant.mac, variant.rf, sections, error) &&
        sections.size() == 4 && pnvm_reservations(sections, true) == std::vector<size_t>{1656,12184};
   check(ok, "MA PNVM four hardware-matched SKUs and fragment lengths");
   if (ok) {
     const std::array<uint32_t,3> keys[] = {{0x610d1,0,0},{0x610d1,3,0},{0xa10d1,0,0},{0x510d1,0,0}};
     const size_t expected[] = {13660,13840,13584,13684};
-    for (size_t i = 0; i < sections.size(); ++i)
-      check(sections[i].sku == keys[i] && sections[i].size == expected[i], "MA PNVM SKU and total byte length");
+    const auto decode_sku = [&](const std::array<uint32_t, 3> &key, uint16_t status) {
+      record.status = status;
+      std::memcpy(record.sku_id.data, key.data(), sizeof(record.sku_id.data));
+      std::memcpy(alive_bytes.data(), &record, sizeof(record));
+      return decode_alive(6, alive_bytes.data(), alive_bytes.size(), alive);
+    };
+    for (size_t i = 0; i < sections.size(); ++i) {
+      const bool decoded = decode_sku(keys[i], IWX_ALIVE_STATUS_OK);
+      const auto *section = alive.find_pnvm(sections);
+      check(decoded && section == &sections[i] && section->size == expected[i], "ALIVE v6 selects exact MA PNVM SKU");
+      if (!section || section->chunks.size() != 2) { check(false, "expected two PNVM fragments"); continue; }
+      std::vector<uint8_t> first(1656), second(12184);
+      std::vector<DmaBuf> buffers{{first.data(), 0x100001000ull, first.size()},
+                                  {second.data(), 0x100002000ull, second.size()}};
+      iwx_prph_scratch_mem_desc_addr_array map{};
+      DmaBuf table{reinterpret_cast<uint8_t *>(&map), 0x100005000ull, sizeof(map)};
+      const auto &a = section->chunks[0], &b = section->chunks[1];
+      check(stage_pnvm(*section, bytes, true, buffers, table) &&
+            map.mem_descs[0] == buffers[0].pa && map.mem_descs[1] == buffers[1].pa && !map.mem_descs[2] &&
+            !std::memcmp(first.data(), bytes.data() + a.offset, a.size) &&
+            !std::memcmp(second.data(), bytes.data() + b.offset, b.size), "selected real MA PNVM fragments match file");
+    }
+    check(decode_sku({0x610d1,0,1}, IWX_ALIVE_STATUS_OK) && !alive.find_pnvm(sections),
+          "unknown third SKU word rejects PNVM");
+    check(decode_sku(keys[0], 0) && !alive.find_pnvm(sections), "failed ALIVE with known SKU rejects PNVM");
+    check(decode_sku({}, IWX_ALIVE_STATUS_OK) && !alive.find_pnvm(sections), "zero SKU rejects PNVM");
+    check(decode_sku(keys[0], IWX_ALIVE_STATUS_OK) && alive.find_pnvm(sections) &&
+          !decode_alive(6, alive_bytes.data(), alive_bytes.size() - 1, alive) &&
+          !alive.find_pnvm(sections) && !alive.umac_error, "truncated ALIVE clears prior SKU and diagnostic pointers");
   }
   return failures;
 }

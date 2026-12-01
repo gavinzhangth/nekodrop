@@ -1,5 +1,7 @@
 # 交接
 
+截至 2026-12-02，这台 Dell 已通过硬件标识采集和还卡。普通安装器尚不支持在此卡上传输文件。原厂驱动在线时，运行 `build\iwxradio\winawdl_radio.exe --identify-mtl` 即可查看已有记录。下一次换驱动的目标是取得 API 89 固件返回的 ALIVE 和平台 SKU。共享后端已将启动至 ALIVE 与应用 PNVM 分开。实机仍缺诊断包入口、经确认的 DMA 停机和还卡流程，以及适合该包的签名。后续按改动范围验证。上轮完整结果见[测试记录](MTL-TESTING.md)。
+
 在 `feature/meteor-lake-7e40` 工作，起点 `051c038`。先读 [移植调查](PORTING-MTL.md)、[进度](MTL-TODO.md)、[测试记录](MTL-TESTING.md) 和 [恢复方案](MTL-RECOVERY.md)。2026-11-27 机主授权把开发分支同步至个人 fork `gavinzhangth/nekodrop`。公开范围为受版本控制的移植成果。上游 PR 仍需实机验证和另行授权。
 
 参考文件在忽略目录 `third_party/{linux-mtl,mtl-references,ForbiddenItlwm,linux-firmware-mtl}`。原厂驱动备份在 `build/mtl-recovery` 和机主选定的移动盘。可自主编译、读取公共资料和运行离线用例。实机测试按阶段说明风险和恢复方法，取得机主同意后执行。原厂 Intel 24.70.0.3 精确匹配 MAG_GfP2 安装节，Windows 报告固件 95.63。2026-11-30 UMDF 实测 MA-B0 / GF-A0、CDB=0，Intel 还卡与联网验收通过。[实测记录](MTL-TESTING.md)

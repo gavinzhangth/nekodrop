@@ -42,3 +42,12 @@
 4. **验收。** 采集验收要求新记录包含两项原始 CSR、有效 MAC/RF 或明确拒绝原因，并可用 --decode-mtl 在 Windows 上重放。还卡验收要求原网卡和扩展可见、PnP Started、Windows 能列出 WLAN、重连原 AP、DNS 和互联网访问恢复。若出现错误状态、反复重连、蓝屏或签名拒绝，记录实验阶段和 SetupAPI 日志，先恢复日常网络。确认数据可重放且还卡成功后，才讨论下一阶段实机启动固件。
 
 [Microsoft 驱动选择 API](https://learn.microsoft.com/en-us/windows/win32/api/newdev/nf-newdev-updatedriverforplugandplaydevicesw) · [PnPUtil](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/pnputil-command-syntax) · [离线驱动维护](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/dism-driver-servicing-command-line-options-s14)
+
+## 首次固件启动的实机窗口
+
+该阶段拟对已识别为 MA-B0 / GF-A0 的测试卡启动 API 89，取得第一条 ALIVE v6 和三个 SKU 字段后停机还卡。现有 UMDF 标识包只能读取两个固定寄存器。普通 Intel 后端的 `open` 在 ALIVE 后还会继续 PNVM 和初始化命令，当前也拒绝接管 MA。二者均不能用于这个窗口。
+
+1. **绑定前**核对离线恢复包、本轮诊断包和签名，重新验证 Intel 主包、扩展、WLAN 和联网基线。关闭正在写入的重要文件。将本轮诊断 INF 的原始名和证书指纹写入离线速查，上次只读实验的包名和指纹仅适用于上次实验。
+2. **装载前**由本地执行进程记录本轮驱动为该设备分配的 DMA 映射、限定的镜像哈希和 D0 标识匹配结果。发行版 AWE 池提供 CPU 物理页号，在该测试设备与驱动栈中仍需建立设备可使用的映射。项目的 WDF 后端已有按设备获取 common-buffer 逻辑地址的实现，可供诊断路径复用。[WDF 逻辑地址](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfcommonbuffer/nf-wdfcommonbuffer-wdfcommonbuffergetalignedlogicaladdress)
+3. **执行和失败处理**仅在有受信任的限范围启动入口、能独立停 DMA 和还卡时发起测试。读取 ALIVE 并校验版本、长度、状态和 SKU；超时、设备消失或状态异常即停止。确认设备已停止访问缓冲区后再释放内存。DMA 地址错误可能造成系统内存损坏或蓝屏，普通换回 Intel 驱动仅能恢复设备绑定。若停机未获确认，在本机按诊断包恢复步骤和系统重启提示处理，再复查 Intel 和联网。
+4. **成功验收**要求保留原始 ALIVE 记录、确认停机、恢复原厂主包与两个扩展、WLAN 重连并通过 DNS 和 HTTPS 检查。这一次只将 SKU 与离线 PNVM 作比对。加载 PNVM、启用射频及测试 AWDL 留到后续窗口。
