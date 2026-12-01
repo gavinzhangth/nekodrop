@@ -1,6 +1,6 @@
 # 交接
 
-截至 2026-12-02，这台 Dell 已通过硬件标识采集和还卡。普通安装器尚不支持在此卡上传输文件。原厂驱动在线时，运行 `build\iwxradio\winawdl_radio.exe --identify-mtl` 即可查看已有记录。下一次换驱动的目标是取得 API 89 固件返回的 ALIVE 和平台 SKU。共享后端已将启动至 ALIVE 与应用 PNVM 分开。实机仍缺诊断包入口、经确认的 DMA 停机和还卡流程，以及适合该包的签名。后续按改动范围验证。上轮完整结果见[测试记录](MTL-TESTING.md)。
+这台 Dell 已通过硬件标识采集和还卡。原厂驱动在线时可运行 `build\iwxradio\winawdl_radio.exe --identify-mtl` 查看已有记录。下次换驱动将使用独立 KMDF 包启动 API 89 并取得 ALIVE v6 和 SKU。用 `scripts/build-kdriver.ps1 -FirmwareAliveOnly` 构建，用 `scripts/mtl-hardware-probe.ps1 -CheckFirmwareAlivePackage` 核对签名。当前本地包的内核签名校验失败，固件启动、DMA 停机和本轮还卡待实机验证。普通安装器仍拒绝接管 MA。后续按改动范围验证。[实机操作及恢复](MTL-RECOVERY.md#首次固件启动的实机窗口)
 
 在 `feature/meteor-lake-7e40` 工作，起点 `051c038`。先读 [移植调查](PORTING-MTL.md)、[进度](MTL-TODO.md)、[测试记录](MTL-TESTING.md) 和 [恢复方案](MTL-RECOVERY.md)。2026-11-27 机主授权把开发分支同步至个人 fork `gavinzhangth/nekodrop`。公开范围为受版本控制的移植成果。上游 PR 仍需实机验证和另行授权。
 

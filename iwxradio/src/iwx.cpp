@@ -107,7 +107,12 @@ uint8_t cck_plcp(unsigned mbps_x2) {
 
 } // namespace
 
+#ifdef NEKO_MTL_ALIVE_ONLY
+// ReleaseHardware destroys this object after power-down. MMIO is no longer valid.
+IwxDevice::~IwxDevice() = default;
+#else
 IwxDevice::~IwxDevice() { stop(); }
+#endif
 
 /* ---------------------------------------------------------------- registers */
 
@@ -335,6 +340,12 @@ bool IwxDevice::alloc_rings(std::string &error) {
     post_rx_buf(i);
   }
 
+#ifdef NEKO_MTL_ALIVE_ONLY
+  // The Gen3 boot context requires an empty command descriptor ring.
+  _cmdq.desc = _dma.alloc(cmd_count * sizeof(iwx_tfh_tfd), 256);
+  if (!_cmdq.desc) { error = "out of DMA memory for boot command ring"; return false; }
+  return true;
+#else
   const auto make_ring = [&](TxRing &ring, unsigned count, unsigned qid, size_t payload) {
     ring.count = count;
     ring.qid = qid;
@@ -387,6 +398,7 @@ bool IwxDevice::alloc_rings(std::string &error) {
     }
   }
   return true;
+#endif
 }
 
 bool IwxDevice::set_hw_ready() {
@@ -461,7 +473,7 @@ bool IwxDevice::apm_init() {
   return true;
 }
 
-void IwxDevice::apm_stop() {
+bool IwxDevice::apm_stop() {
   setb(IWX_CSR_DBG_LINK_PWR_MGMT_REG, IWX_CSR_RESET_LINK_PWR_MGMT_DISABLED);
   setb(IWX_CSR_HW_IF_CONFIG_REG,
        IWX_CSR_HW_IF_CONFIG_REG_PREPARE | IWX_CSR_HW_IF_CONFIG_REG_ENABLE_PME);
@@ -470,19 +482,22 @@ void IwxDevice::apm_stop() {
   delay_us(5000);
   if (bz()) {
     setb(IWX_CSR_GP_CNTRL, IWX_CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_REQ);
-    if (!poll_bit(IWX_CSR_GP_CNTRL, IWX_CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS,
-                  IWX_CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS, 100))
+    const bool stopped = poll_bit(IWX_CSR_GP_CNTRL, IWX_CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS,
+                                  IWX_CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_STATUS, 100);
+    if (!stopped)
       _log("timeout waiting for the Bz bus master to stop");
     delay_us(20000);
     clrb(IWX_CSR_GP_CNTRL,
          IWX_CSR_GP_CNTRL_REG_FLAG_MAC_INIT | IWX_CSR_GP_CNTRL_REG_FLAG_BZ_MAC_ACCESS_REQ);
-    return;
+    return stopped;
   }
   setb(IWX_CSR_RESET, IWX_CSR_RESET_REG_FLAG_STOP_MASTER);
-  if (!poll_bit(IWX_CSR_RESET, IWX_CSR_RESET_REG_FLAG_MASTER_DISABLED,
-                IWX_CSR_RESET_REG_FLAG_MASTER_DISABLED, 100))
+  const bool stopped = poll_bit(IWX_CSR_RESET, IWX_CSR_RESET_REG_FLAG_MASTER_DISABLED,
+                                IWX_CSR_RESET_REG_FLAG_MASTER_DISABLED, 100);
+  if (!stopped)
     _log("timeout waiting for the bus master to stop");
   clrb(IWX_CSR_GP_CNTRL, IWX_CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
+  return stopped;
 }
 
 /* Nothing here takes interrupts: every cause stays masked, so the card never
@@ -755,6 +770,7 @@ bool IwxDevice::boot_to_alive(std::string &error) {
 
   /* From here the card may write into our memory: arm the stop the proxy
    * replays if this process dies (iwx_disable_rx_dma + stop master). */
+#ifndef NEKO_MTL_ALIVE_ONLY
   {
     std::vector<RegOp> close_ops =
         bz() ? std::vector<RegOp>{{IWX_CSR_GP_CNTRL, IWX_CSR_GP_CNTRL_REG_FLAG_BUS_MASTER_DISABLE_REQ, 2},
@@ -766,6 +782,7 @@ bool IwxDevice::boot_to_alive(std::string &error) {
       return false;
     }
   }
+#endif
 
   _alive_seen = false;
   _alive = {};
@@ -2886,11 +2903,23 @@ void IwxDevice::post_rx_buf(unsigned index) {
 void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
   const auto *pkt = reinterpret_cast<const iwx_rx_packet *>(raw);
   const int qid = pkt->hdr.qid;
-  const int idx = pkt->hdr.idx;
-  uint32_t code = IWX_WIDE_ID(pkt->hdr.group_id, pkt->hdr.cmd);
   const size_t plen = len - sizeof(pkt->len_n_flags) - sizeof(pkt->hdr);
   const uint8_t *payload = pkt->data;
 
+#ifdef NEKO_MTL_ALIVE_ONLY
+  // No command responses, data frames or later notifications in this image.
+  if (!_capture || _alive_seen || !(qid & 0x80) || pkt->hdr.cmd != IWX_ALIVE ||
+      (pkt->hdr.group_id != IWX_LEGACY_GROUP && pkt->hdr.group_id != IWX_LONG_GROUP)) return;
+  static_assert(sizeof(_capture->payload) == sizeof(iwx_alive_resp_v5) + 16);
+  _capture->version = _fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE);
+  _capture->length = static_cast<unsigned>(plen);
+  if (plen == sizeof(_capture->payload)) std::memcpy(_capture->payload, payload, plen);
+  decode_alive(static_cast<uint8_t>(_capture->version), payload, plen, _alive);
+  _alive_seen = true;
+  return;
+#else
+  const int idx = pkt->hdr.idx;
+  uint32_t code = IWX_WIDE_ID(pkt->hdr.group_id, pkt->hdr.cmd);
   if (qid == IWX_DQA_CMD_QUEUE && ma::matches(_proxy.device())) {
     if (idx >= int(_cmd_slots.size()) || !_cmd_slots[idx].pending ||
         !ma_command_reply_matches(_cmd_slots[idx].command, pkt->hdr)) return;
@@ -3027,6 +3056,7 @@ void IwxDevice::handle_packet(const uint8_t *raw, size_t len) {
       if (_cmdq.queued) _cmdq.queued--;
     }
   }
+#endif
 }
 
 void IwxDevice::handle_mpdu(const uint8_t *payload, size_t len, bool rada) {

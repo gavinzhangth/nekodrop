@@ -136,6 +136,10 @@ MSVC 运行 `scripts/build-radio.ps1 -TestMeteorLake` 共 381 项通过，WiFiCx
 
 ### 后续实机验收顺序
 
+首次固件启动的 KMDF 诊断包已完成针对性构建。InfVerif 和 Inf2Cat 通过，展开本地送签 CAB 后逐一校验了包内五个驱动文件和配套 PDB。链接映射包含启动至 ALIVE、WDF DMA 分配和停机握手，未链接普通无线打开、加载 PNVM、初始化命令、监听、换信道或数据发送入口。身份探测包、普通 WiFiCx 和用户态无线进程分别通过构建。
+
+Windows PowerShell 验证了原始 ALIVE 字节与 SKU 一致、SKU 不一致、错误长度及停机未确认的模拟回执。针对本地 ALIVE 包的 `-CheckFirmwareAlivePackage` 在内核签名校验处终止，CAT 为 `NotSigned`。本轮 Windows 报告 Intel `Netwtw14 / oem399.inf`、PnP OK、链路 Up。实机 ALIVE、SKU、停机和本轮还卡仍待签名包测试。
+
 1. 本机已取得只读采样并还卡。新设备仍需核对恢复文件、包身份、PCI/subsystem 和独立的原始 CSR。A0、未知组合或全一读数在此停止。
 2. 单独批准上电/DMA 阶段，记录 IML、段数、环参数、ALIVE 版本/长度/status、SKU 匹配、PNVM 完成和超时；每次失败都验证还卡。在获得有效 SKU 之前不选 PNVM 块。
 3. 通过初始化后，依次验证被动 RX、合法信道和时间戳、单播 ACK、信道切换和 AWDL 同步。与苹果设备分别测试双方发现、发件、收件、取消、超时和哈希一致；不依赖共同 WLAN。
