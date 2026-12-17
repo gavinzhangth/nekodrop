@@ -4,7 +4,7 @@
 #include <ntddk.h>
 #include <wdf.h>
 #include <initguid.h>
-#include "pci.h"
+#include <wdmguid.h>
 #include <ntstrsafe.h>
 #include "ma_probe_record.h"
 
@@ -21,23 +21,50 @@ EVT_WDF_DEVICE_RELEASE_HARDWARE Release;
 EVT_WDF_DEVICE_D0_ENTRY Capture;
 EVT_WDF_DRIVER_DEVICE_ADD Add;
 
+NTSTATUS ReadConfig(WDFDEVICE device, PCI_COMMON_CONFIG &pci) {
+  BUS_INTERFACE_STANDARD bus{};
+  NTSTATUS status = WdfFdoQueryForInterface(device, &GUID_BUS_INTERFACE_STANDARD,
+      reinterpret_cast<PINTERFACE>(&bus), sizeof(bus), 1, nullptr);
+  if (!NT_SUCCESS(status)) return status;
+  ULONG bytes = bus.GetBusData(bus.Context, PCI_WHICHSPACE_CONFIG, &pci, 0, PCI_COMMON_HDR_LENGTH);
+  bus.InterfaceDereference(bus.Context);
+  if (bytes != PCI_COMMON_HDR_LENGTH || pci.VendorID != 0x8086 ||
+      !ma::matches(pci.DeviceID) || (pci.HeaderType & 0x7f) != PCI_DEVICE_TYPE) return STATUS_NO_SUCH_DEVICE;
+  return STATUS_SUCCESS;
+}
+
 NTSTATUS Prepare(WDFDEVICE device, WDFCMRESLIST raw, WDFCMRESLIST translated) {
   auto p = Context(device);
   PCI_COMMON_CONFIG pci{};
-  NTSTATUS status = ma::ReadConfig(device, pci);
+  NTSTATUS status = ReadConfig(device, pci);
   if (!NT_SUCCESS(status)) return status;
   p->device = pci.DeviceID;
   p->subvendor = pci.u.type0.SubVendorID;
   p->subsystem = pci.u.type0.SubSystemID;
   p->pci_revision = pci.RevisionID;
-  return ma::MapBar0(pci, raw, translated, kSpan, PAGE_READONLY, p->csr);
+  const ULONG bar = pci.u.type0.BaseAddresses[0];
+  if ((bar & 1) || ((bar & 6) != 0 && (bar & 6) != 4)) return STATUS_DEVICE_CONFIGURATION_ERROR;
+  ULONGLONG address = bar & ~0xfu;
+  if ((bar & 6) == 4) address |= ULONGLONG(pci.u.type0.BaseAddresses[1]) << 32;
+  if (!address || WdfCmResourceListGetCount(raw) != WdfCmResourceListGetCount(translated))
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
+  for (ULONG i = 0; i < WdfCmResourceListGetCount(raw); ++i) {
+    auto r = WdfCmResourceListGetDescriptor(raw, i);
+    auto t = WdfCmResourceListGetDescriptor(translated, i);
+    if (!r || !t || r->Type != CmResourceTypeMemory || t->Type != CmResourceTypeMemory ||
+        ULONGLONG(r->u.Memory.Start.QuadPart) != address ||
+        r->u.Memory.Length < kSpan || t->u.Memory.Length < kSpan) continue;
+    p->csr = static_cast<PUCHAR>(MmMapIoSpaceEx(t->u.Memory.Start, kSpan, PAGE_READONLY | PAGE_NOCACHE));
+    return p->csr ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+  }
+  return STATUS_DEVICE_CONFIGURATION_ERROR;
 }
 
 NTSTATUS Capture(WDFDEVICE device, WDF_POWER_DEVICE_STATE) {
   auto p = Context(device);
   if (!p->csr) return STATUS_DEVICE_NOT_READY;
   PCI_COMMON_CONFIG pci{};
-  NTSTATUS status = ma::ReadConfig(device, pci);
+  NTSTATUS status = ReadConfig(device, pci);
   if (!NT_SUCCESS(status)) return status;
   if (!(pci.Command & PCI_ENABLE_MEMORY_SPACE) || pci.DeviceID != p->device ||
       pci.u.type0.SubSystemID != p->subsystem || pci.u.type0.SubVendorID != p->subvendor)

@@ -37,9 +37,6 @@
 /* Host-side Block Ack receive reordering (rx_reorder.h; RxFrame comes from
  * radio_backend.h above). */
 #include "rx_reorder.h"
-#ifdef NEKO_MTL_ALIVE_ONLY
-#include "alive.h"
-#endif
 
 class IwxDevice {
 public:
@@ -55,9 +52,6 @@ public:
   explicit IwxDevice(Logger log)
       : _log(std::move(log)), _reorder([this](const RxFrame &f) { emit_rx(f); }) {}
   ~IwxDevice();
-#ifdef NEKO_MTL_ALIVE_ONLY
-  bool capture_alive(MtlAliveResult &result, std::string &error);
-#endif
 
   /* Opens the card, boots its firmware and runs the init sequence. */
   bool open(const Options &options, std::string &error);
@@ -274,7 +268,7 @@ private:
   void clear_persistence_bit();
   void force_power_gating();
   bool apm_init();
-  bool apm_stop();
+  void apm_stop();
   bool start_hw();
   void mask_interrupts();
   void nic_config();
@@ -419,9 +413,6 @@ private:
 
   /* Notifications the bring-up waits for */
   FwAlive _alive;
-#ifdef NEKO_MTL_ALIVE_ONLY
-  MtlAliveResult *_capture = nullptr;
-#endif
   bool _alive_seen = false, _init_complete = false;
   int _trace_packets = 0; /* packets still to log during the init handshake */
   /* #39/#43 diagnostics: notification IDs nothing handled (each logged once,

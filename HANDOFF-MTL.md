@@ -1,6 +1,8 @@
 # 交接
 
-这台 Dell 已通过硬件标识采集和还卡。原厂驱动在线时可运行 `build\iwxradio\winawdl_radio.exe --identify-mtl` 查看已有记录。下次换驱动将使用独立 KMDF 包启动 API 89 并取得 ALIVE v6 和 SKU。用 `scripts/build-kdriver.ps1 -FirmwareAliveOnly` 构建，用 `scripts/mtl-hardware-probe.ps1 -CheckFirmwareAlivePackage` 核对签名。当前本地包的内核签名校验失败，固件启动、DMA 停机和本轮还卡待实机验证。普通安装器仍拒绝接管 MA。后续按改动范围验证。[实机操作及恢复](MTL-RECOVERY.md#首次固件启动的实机窗口)
+这台 Dell 的硬件标识和 Intel 还卡已在 Windows 验证。按项目既有路线，服务负责接管和还卡，UMDF 代理提供寄存器访问，`iwxradio` 负责固件、队列和收发。测试包沿用项目的本机 UMDF 签名流程。机主无需向微软提交驱动。[适配技能](.claude/skills/add-wifi-card/SKILL.md) · [安装器](installer/install.ps1)
+
+在仓库根目录运行 `build\iwxradio\winawdl_radio.exe --identify-mtl --firmware third_party\linux-firmware-mtl`，可在 Intel 在线时根据上次 D0 记录选取并解析本机的 API 89 固件和 PNVM。`driver/regproxy/build.ps1 -MeteorLakeRadio` 生成该 Dell 专用的未签名 UMDF 代理包。下一项开发是给用户态后端的 `boot_to_alive` 接上单次启动入口、停机确认和本地还卡脚本。首次实测只取固件 ALIVE v6 与平台 SKU，随后还卡。日常安装器中的 7E40 仍为实验状态。[实测记录](MTL-TESTING.md) · [恢复方案](MTL-RECOVERY.md)
 
 在 `feature/meteor-lake-7e40` 工作，起点 `051c038`。先读 [移植调查](PORTING-MTL.md)、[进度](MTL-TODO.md)、[测试记录](MTL-TESTING.md) 和 [恢复方案](MTL-RECOVERY.md)。2026-11-27 机主授权把开发分支同步至个人 fork `gavinzhangth/nekodrop`。公开范围为受版本控制的移植成果。上游 PR 仍需实机验证和另行授权。
 

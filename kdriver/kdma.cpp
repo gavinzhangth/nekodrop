@@ -32,12 +32,6 @@ DmaBuf DmaPool::alloc(size_t size, size_t align) {
     return b;
   b.va = static_cast<uint8_t *>(WdfCommonBufferGetAlignedVirtualAddress(cb));
   b.pa = static_cast<uint64_t>(WdfCommonBufferGetAlignedLogicalAddress(cb).QuadPart);
-#ifdef NEKO_MTL_ALIVE_ONLY
-  if (!b.va || !b.pa || (align > 1 && (b.pa & (align - 1))) || b.pa > UINT64_MAX - (size - 1)) {
-    WdfObjectDelete(cb);
-    return {};
-  }
-#endif
   b.size = size;
   RtlZeroMemory(b.va, size);
   _frames.push_back(reinterpret_cast<uintptr_t>(cb));

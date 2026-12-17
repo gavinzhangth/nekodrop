@@ -47,6 +47,7 @@
 #include "iwx.h"
 #include "ma_probe_record.h"
 #include "iwxreg.h"
+#include "plat.h"
 #include "wifi_sta.h"
 #include "pipe_server.h"
 #include "kdev.h"
@@ -381,9 +382,58 @@ private:
 
 } // namespace
 
+// Replay the saved raw words through the same card and firmware parsers as open().
+// No radio object or DMA pool is needed, even while Intel owns the card.
+static bool check_mtl_firmware(const wchar_t *instance, const wchar_t *record, const char *directory) {
+  long long timestamp = 0;
+  unsigned pci = 0, subsystem = 0, subvendor = 0, revision = 0;
+  unsigned long hw = 0, rf = 0;
+  wchar_t prefix[80]{}, raw_fields[160]{};
+  if (std::swscanf(record, L"v=1 time=%18lld pci=8086:%4x subsys=%4x%4x pciRev=%2x "
+                           L"CSR_HW_REV=0x%8lx CSR_HW_RF_ID=0x%8lx",
+                   &timestamp, &pci, &subsystem, &subvendor, &revision, &hw, &rf) != 7 ||
+      timestamp <= 0 || !ma::matches(pci) ||
+      std::swprintf(raw_fields, ARRAYSIZE(raw_fields), L"v=1 time=%lld pci=8086:%04x subsys=%04x%04x pciRev=%02x "
+                    L"CSR_HW_REV=0x%08lx CSR_HW_RF_ID=0x%08lx ",
+                    timestamp, pci, subsystem, subvendor, revision, hw, rf) < 0 ||
+      std::wcsncmp(record, raw_fields, std::wcslen(raw_fields)) != 0 ||
+      std::swprintf(prefix, ARRAYSIZE(prefix), L"PCI\\VEN_8086&DEV_%04X&SUBSYS_%04X%04X&REV_%02X\\",
+                    pci, subsystem, subvendor, revision) < 0 ||
+      _wcsnicmp(instance, prefix, std::wcslen(prefix)) != 0) {
+    std::fprintf(stderr, "Invalid D0 capture or PCI identity mismatch.\n");
+    return false;
+  }
+  const auto card = cards::select(static_cast<uint16_t>(pci), hw, rf);
+  if (card.firmware.empty() || card.pnvm.empty()) {
+    std::fprintf(stderr, "%s\n", card.why.c_str());
+    return false;
+  }
+  std::string path(directory);
+  if (!path.empty() && path.back() != '\\' && path.back() != '/') path += '\\';
+  Firmware fw;
+  std::vector<uint8_t> pnvm;
+  std::vector<PnvmSection> sections;
+  std::string error;
+  if (!fw.load(path + card.firmware, error) || !plat_read_file(path + card.pnvm, pnvm, error) ||
+      !parse_pnvm(pnvm, cards::mac_type(cards::legacy_hw_rev(hw)), cards::rf_type(rf), sections, error)) {
+    std::fprintf(stderr, "%s\n", error.c_str());
+    return false;
+  }
+  const auto api = ma::identify(pci, hw, rf).offline_api;
+  if (fw.version.rfind(std::to_string(api) + ".", 0) != 0 || !fw.iml_len || !fw.has_ma_listener_api() ||
+      fw.notif_version(IWX_LEGACY_GROUP, IWX_ALIVE) != 6 || sections.empty()) {
+    std::fprintf(stderr, "Incompatible MA firmware or PNVM for the captured MAC/RF.\n");
+    return false;
+  }
+  std::wprintf(L"Candidate %hs (version %hs, IML %zu bytes); %hs (%zu matching sections). "
+               L"Platform SKU awaits a live ALIVE.\n", card.firmware.c_str(), fw.version.c_str(), fw.iml_len,
+               card.pnvm.c_str(), sections.size());
+  return true;
+}
+
 // Read the two packages' saved D0 samples through PnP, including after
 // Windows has restored Intel. This path never opens the radio proxy.
-static int show_mtl_probe_record() {
+static int show_mtl_probe_record(const char *firmware_dir) {
   HDEVINFO devices = SetupDiGetClassDevsW(nullptr, L"PCI", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
   if (devices == INVALID_HANDLE_VALUE) {
     std::fprintf(stderr, "PCI enumeration failed (%lu)\n", GetLastError());
@@ -413,7 +463,10 @@ static int show_mtl_probe_record() {
         reinterpret_cast<PBYTE>(record), sizeof(record), &used, 0) &&
         type == DEVPROP_TYPE_STRING && used >= sizeof(wchar_t) && used <= sizeof(record) &&
         used % sizeof(wchar_t) == 0 && record[used / sizeof(wchar_t) - 1] == L'\0';
-    if (umdf) std::wprintf(L"Last UMDF D0 capture: %ls\n", record);
+    if (umdf) {
+      std::wprintf(L"Last UMDF D0 capture: %ls\n", record);
+      if (firmware_dir && !check_mtl_firmware(id, record, firmware_dir)) complete = false;
+    }
     HKEY key = SetupDiOpenDevRegKey(devices, &info, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_QUERY_VALUE);
     DWORD size = sizeof(record);
     LONG status = ERROR_INVALID_HANDLE;
@@ -421,8 +474,10 @@ static int show_mtl_probe_record() {
       status = RegGetValueW(key, nullptr, L"NekodropMtlProbeV1", RRF_RT_REG_SZ, nullptr, record, &size);
       RegCloseKey(key);
     }
-    if (status == ERROR_SUCCESS) std::wprintf(L"Last KMDF D0 capture: %ls\n", record);
-    else if (!umdf) {
+    if (status == ERROR_SUCCESS) {
+      std::wprintf(L"Last KMDF D0 capture: %ls\n", record);
+      if (!umdf && firmware_dir && !check_mtl_firmware(id, record, firmware_dir)) complete = false;
+    } else if (!umdf) {
       std::wprintf(L"No readable Windows D0 capture.\n");
       complete = false;
     }
@@ -456,12 +511,16 @@ int main(int argc, char **argv) {
     return *v.prefix ? 0 : 1;
   }
   if (argc >= 2 && std::strcmp(argv[1], "--identify-mtl") == 0) {
-    return argc == 2 ? show_mtl_probe_record() : 2;
+    if (argc == 2) return show_mtl_probe_record(nullptr);
+    if (argc == 4 && std::strcmp(argv[2], "--firmware") == 0 && *argv[3])
+      return show_mtl_probe_record(argv[3]);
+    std::fprintf(stderr, "--identify-mtl [--firmware DIR]\n");
+    return 2;
   }
   Options opt;
   if (!parse_options(argc, argv, opt)) {
     std::fprintf(stderr,
-                 "usage: %s --identify-mtl | --decode-mtl <pci> <rev> <rf> [<crf> <wfpm>] | <channel> [--width 20|40|80] [--country XX]\n"
+                 "usage: %s --identify-mtl [--firmware DIR] | --decode-mtl <pci> <rev> <rf> [<crf> <wfpm>] | <channel> [--width 20|40|80] [--country XX]\n"
                  "          [--mac-type listener|ibss|sta] [--firmware DIR]\n"
                  "          [--data-rate 6|12|24|36|48|54|MCS0..MCS15] [--verbose]\n",
                  argv[0]);

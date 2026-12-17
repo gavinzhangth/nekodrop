@@ -3,10 +3,8 @@
 [CmdletBinding(DefaultParameterSetName='Inventory')]
 param(
   [Parameter(Mandatory,ParameterSetName='Capture')][switch]$CaptureAndRestore,
-  [Parameter(Mandatory,ParameterSetName='Alive')][switch]$FirmwareAliveAndRestore,
-  [Parameter(Mandatory,ParameterSetName='Check')][switch]$CheckFirmwareAlivePackage,
-  [Parameter(Mandatory,ParameterSetName='Alive')][Parameter(Mandatory,ParameterSetName='Capture')][string]$IntelBackupInf,
-  [Parameter(ParameterSetName='Check')][Parameter(ParameterSetName='Alive')][Parameter(ParameterSetName='Capture')][string]$ProbePackage,
+  [Parameter(Mandatory,ParameterSetName='Capture')][string]$IntelBackupInf,
+  [Parameter(ParameterSetName='Capture')][string]$ProbePackage,
   [Parameter(ParameterSetName='Capture')][ValidateSet('UMDF','KMDF')][string]$Transport,
   [Parameter(Mandatory,ParameterSetName='Test')][switch]$SelfTest
 )
@@ -17,10 +15,6 @@ $enumPath = 'HKLM:\SYSTEM\CurrentControlSet\Enum'
 $umdfRecordKey = '{218b4f26-2d50-4dca-ab6c-e47faa77a604} 2'
 
 function Get-ProbePackageInfo([string]$kind) {
-  if ($kind -eq 'ALIVE') {
-    return @{ Name='nekodrop-mtl-alive'; Source='kdriver\alive'; Build='build\kdriver-alive\package'
-      Binary='sys'; Policy='/kp'; Service='nekodrop-mtl-alive' }
-  }
   if ($kind -eq 'UMDF') {
     return @{ Name='nekodrop-mtl-umdf'; Source='driver\regproxy'; Build='build\mtl-umdf-probe\package'
       Binary='dll'; Policy='/pa'; Service='WUDFRd' }
@@ -63,52 +57,7 @@ function Test-FreshReport([string]$text, [long]$start) {
   [long]$time = 0
   return [long]::TryParse($Matches[1], [ref]$time) -and $time -ge $start -and $time -le [DateTime]::UtcNow.ToFileTimeUtc()
 }
-function Test-AliveReceipt([string]$text) {
-  $prefix = '^v=1 rev=00000441 rf=2010d000 ok=1 hwTouched=1 masterStopped=1 dmaPages=[1-9]\d* '
-  if ($text -notmatch ($prefix + 'aliveVer=6 len=144 status=cafe sku=([a-f0-9]{8}/[a-f0-9]{8}/[a-f0-9]{8}) raw=([a-f0-9]{288}) detail=ok$')) { return $false }
-  $sku = $Matches[1]
-  $hex = $Matches[2]
-  $bytes = [byte[]]::new(144)
-  for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($hex.Substring(2*$i,2),16) }
-  $rawSku = (116,120,124 | ForEach-Object { '{0:x8}' -f [BitConverter]::ToUInt32($bytes,$_) }) -join '/'
-  return [BitConverter]::ToUInt16($bytes,0) -eq 0xcafe -and $rawSku -eq $sku -and $sku -ne '00000000/00000000/00000000'
-}
-function Initialize-AliveClient {
-  if ('MtlFirmwareAlive' -as [type]) { return }
-  Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Text;
-using Microsoft.Win32.SafeHandles;
-public static class MtlFirmwareAlive {
-  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-  static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
-  [DllImport("kernel32.dll", SetLastError=true)]
-  static extern bool DeviceIoControl(SafeFileHandle device, uint code, IntPtr input, int inputBytes, [Out] byte[] output, int outputBytes, out int returned, IntPtr overlapped);
-  public static string Capture() {
-    using (var device = CreateFile(@"\\.\Global\NekodropMtlAlive", 0xc0000000, 0, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
-      if (device.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
-      byte[] output = new byte[1024];
-      int n;
-      if (!DeviceIoControl(device, 0x22e000, IntPtr.Zero, 0, output, output.Length, out n, IntPtr.Zero))
-        throw new Win32Exception(Marshal.GetLastWin32Error());
-      return Encoding.ASCII.GetString(output, 0, n);
-    }
-  }
-}
-'@
-}
 if ($SelfTest) {
-  Initialize-AliveClient
-  $raw = [byte[]]::new(144)
-  $raw[0] = 0xfe; $raw[1] = 0xca; $raw[116] = 1
-  $hex = [BitConverter]::ToString($raw).Replace('-','').ToLowerInvariant()
-  $alive = "v=1 rev=00000441 rf=2010d000 ok=1 hwTouched=1 masterStopped=1 dmaPages=550 aliveVer=6 len=144 status=cafe sku=00000001/00000000/00000000 raw=$hex detail=ok"
-  if (!(Test-AliveReceipt $alive) -or (Test-AliveReceipt ($alive.Replace('masterStopped=1','masterStopped=0'))) -or
-      (Test-AliveReceipt ($alive.Replace('sku=00000001','sku=00000002'))) -or (Test-AliveReceipt ($alive.Replace('len=144','len=143')))) {
-    throw 'ALIVE receipt validation failed'
-  }
   if ((Get-CaptureTransport '' '') -ne 'UMDF') { throw 'Expected UMDF as the capture default' }
   foreach ($kind in 'UMDF','KMDF') {
     $info = Get-ProbePackageInfo $kind
@@ -172,7 +121,7 @@ function Get-ProbeRecord([string]$instance, [string]$kind) {
   $parameters = Get-Item -LiteralPath "$enumPath\$instance\Device Parameters" -ErrorAction SilentlyContinue
   if ($parameters) { $parameters.GetValue('NekodropMtlProbeV1', $null) }
 }
-if (!$CaptureAndRestore -and !$FirmwareAliveAndRestore -and !$CheckFirmwareAlivePackage) {
+if (!$CaptureAndRestore) {
   foreach ($model in (Get-ChildItem -LiteralPath "$enumPath\PCI" | Where-Object PSChildName -match '^VEN_8086&DEV_(7E40|2729)&')) {
     foreach ($key in (Get-ChildItem -LiteralPath $model.PSPath)) {
       $id = "PCI\$($model.PSChildName)\$($key.PSChildName)"
@@ -205,47 +154,15 @@ function Test-OriginalBinding {
       $now.Service -eq $baseline.Service -and (Get-PnpDevice -InstanceId $id).Status -eq 'OK')
   } catch { return $false }
 }
-function Test-IntelInternet($instance) {
-  $nic = Get-NetAdapter -Physical -ErrorAction Stop | Where-Object PnPDeviceID -eq $instance
-  if (!$nic -or $nic.Status -ne 'Up') { return $false }
-  $ip = Get-NetIPAddress -AddressFamily IPv4 -InterfaceIndex $nic.ifIndex -ErrorAction SilentlyContinue |
-    Where-Object { $_.AddressState -eq 'Preferred' -and !$_.SkipAsSource } | Select-Object -First 1
-  if (!$ip) { return $false }
-  if (!(Resolve-DnsName github.com -Type A -DnsOnly -QuickTimeout -ErrorAction SilentlyContinue)) { return $false }
-  & curl.exe --noproxy '*' --interface $ip.IPAddress --ipv4 --head --silent --fail --output NUL --max-time 6 'https://github.com/'
-  return $LASTEXITCODE -eq 0
-}
 function Confirm-PackageMember($catalog, $file, $policy) {
   & $toolset.SignTool verify /q $policy /c $catalog $file
   if ($LASTEXITCODE) { throw "Catalog verification ($policy) failed for $file" }
 }
 
-function Confirm-AliveImage($pkg,$catalog) {
-  $image = Join-Path $pkg 'iwlwifi-ma-b0-gf-a0-89.ucode'
-  if ((Get-FileHash -LiteralPath $image).Hash -ne 'FD745741F4B9D722CFDC313747F04B4375C1E30370B97DE59E2E9712E151822E') { throw 'Unexpected API 89 image' }
-  Confirm-PackageMember $catalog $image '/kp'
-}
-
-if ($CheckFirmwareAlivePackage) {
-  $info = Get-ProbePackageInfo 'ALIVE'
-  if (!$ProbePackage) { $ProbePackage = Join-Path $repo $info.Build }
-  $infName = $info.Name + '.inf'
-  if ((Get-FileHash -LiteralPath (Join-Path $ProbePackage $infName)).Hash -ne
-      (Get-FileHash -LiteralPath (Join-Path (Join-Path $repo $info.Source) $infName)).Hash) { throw 'Unexpected diagnostic INF' }
-  . "$PSScriptRoot\toolchain.ps1"
-  $toolset = Initialize-Toolchain
-  $catalog = Join-Path $ProbePackage ($info.Name + '.cat')
-  Confirm-PackageMember $catalog (Join-Path $ProbePackage $infName) '/kp'
-  Confirm-PackageMember $catalog (Join-Path $ProbePackage ($info.Name + '.sys')) '/kp'
-  Confirm-AliveImage $ProbePackage $catalog
-  'ALIVE package checks passed (no installation)'
-  return
-}
-
 if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Approved capture requires a local elevated console.' }
 function Invoke-ApprovedCapture {
-$Transport = if ($FirmwareAliveAndRestore) { 'ALIVE' } else { Get-CaptureTransport $Transport $ProbePackage }
+$Transport = Get-CaptureTransport $Transport $ProbePackage
 $present = Get-OnlyPresentInstance
 $id = $present.InstanceId
 $baseline = Get-Binding $id
@@ -270,11 +187,6 @@ $pkg = Split-Path $probeInf
 $catalog = Join-Path $pkg ($info.Name + '.cat')
 Confirm-PackageMember $catalog $probeInf $info.Policy
 Confirm-PackageMember $catalog (Join-Path $pkg ($info.Name + '.' + $info.Binary)) $info.Policy
-if ($FirmwareAliveAndRestore) {
-  Confirm-AliveImage $pkg $catalog
-  Initialize-AliveClient
-  if (!(Test-IntelInternet $id)) { throw 'Intel WLAN/DNS/HTTPS baseline failed before binding' }
-}
 # Export the currently bound package with Windows, independent of the supplied
 # backup. Restore from this complete distribution directory.
 $session = Join-Path $repo ("build\mtl-recovery\probe-" + [guid]::NewGuid())
@@ -301,15 +213,6 @@ Write-Host "Recovery receipt and original driver: $session"
 if (!(Test-OriginalBinding)) { throw 'Intel binding changed during preflight' }
 $start = [DateTime]::UtcNow.ToFileTimeUtc()
 $capture = Invoke-CaptureTransaction { Set-Binding $probeInf } {
-  if ($FirmwareAliveAndRestore) {
-    $bound = Get-Binding $id
-    if ($bound.Service -ne $info.Service -or $bound.Inf -notin @(Get-PublishedProbe)) {
-      throw 'Expected ALIVE diagnostic package before requesting firmware boot'
-    }
-    $report = [MtlFirmwareAlive]::Capture()
-    $report | Set-Content -LiteralPath "$session\alive.txt" -Encoding UTF8
-    return $report
-  }
   for ($i = 0; $i -lt 30; $i++) {
     $report = Get-ProbeRecord $id $Transport
     if (Test-FreshReport $report $start) {
@@ -332,23 +235,8 @@ $capture = Invoke-CaptureTransaction { Set-Binding $probeInf } {
     & pnputil /delete-driver $published | Out-Host
     if ($LASTEXITCODE) { throw "Intel restored, but could not remove diagnostic package $published" }
   }
-  if ($FirmwareAliveAndRestore) {
-    $until = [DateTime]::UtcNow.AddSeconds(60)
-    do {
-      $online = Test-IntelInternet $id
-      if ($online) { break }
-      Start-Sleep -Seconds 2
-    } while ([DateTime]::UtcNow -lt $until)
-    [pscustomobject]@{ Binding=(Get-Binding $id); IntelDnsHttps=$online } |
-      ConvertTo-Json | Set-Content -LiteralPath "$session\restored.json" -Encoding UTF8
-    if (!$online) { throw "Intel is rebound but WLAN/DNS/HTTPS recovery is unconfirmed. See $session and MTL-RECOVERY.md." }
-  }
 }
 Write-Output $capture
-if ($FirmwareAliveAndRestore) {
-  if (!(Test-AliveReceipt $capture)) { throw "Intel restored. Firmware boot or DMA stop was not confirmed. See $session\alive.txt." }
-  return
-}
 if ($capture -notmatch ' status=offline-candidate ') { throw 'Intel restored. The capture did not select an offline firmware candidate.' }
 }
 $mutex = [Threading.Mutex]::new($false, 'Global\NekodropMtlProbeCapture')

@@ -19,7 +19,7 @@
 先进入 WinRE 的“启动设置 → 安全模式”，能进入系统时按上述步骤处理。若无法启动，使用 WinRE 或 Windows 安装介质的“修复计算机”。在命令提示符用 `diskpart` 的 `list volume`、`exit` 及 `dir D:\Windows` 核实离线 Windows 盘符；如卷已锁定，由机主在本地解锁。以下用 D: 代表**已核实**的 Windows 卷，E: 代表备份介质。
 
 1. `dism /Image:D:\ /Get-Drivers /Format:Table` 查清实验包。再用 `dism /Image:D:\ /Get-DriverInfo /Driver:oemNN.inf` 复核原始 INF、提供者及日期。无法确认就停止移除操作。
-2. 仅对已核实的实验包使用 `dism /Image:D:\ /Remove-Driver /Driver:oemNN.inf`。丢失原厂包时，使用 `dism /Image:D:\ /Add-Driver /Driver:E:\Nekodrop-AX211-Recovery-E7997C8C\2026-11-28 /Recurse`。重新启动，根据需要通过安全模式阻止实验服务自动启动；复查 PnP 和 WLAN。
+2. 仅对已核实的实验包使用 `dism /Image:D:\ /Remove-Driver /Driver:oemNN.inf`。丢失原厂包时，使用 `dism /Image:D:\ /Add-Driver /Driver:E:\mtl-recovery /Recurse`。重新启动，根据需要通过安全模式阻止实验服务自动启动；复查 PnP 和 WLAN。
 3. 保留本地 minidump、SetupAPI.dev.log、失败阶段和原厂还卡结果。若仍不能启动，使用预备好的系统还原点或既有系统备份；停止后续实验。
 
 ## 第一次 Windows Hardware Probe Only 测试方案
@@ -45,25 +45,11 @@
 
 ## 首次固件启动的实机窗口
 
-独立 KMDF 包 `nekodrop-mtl-alive.inf` 在设备管理器的“系统设备”中显示为 **nekodrop AX211 firmware ALIVE diagnostic**。绑定后等待本地管理员的单次请求。驱动核对本次 Dell 的硬件标识和固定 SHA-256 的 API 89 镜像，使用本设备 WDF 公共缓冲区的逻辑地址启动固件并返回 ALIVE 原始字节。[WDF 公共缓冲区](https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/using-common-buffers)
+**断网后可直接使用的恢复步骤**　在本地按 Win+R，输入 `devmgmt.msc`。找到硬件 ID 为 `PCI\VEN_8086&DEV_7E40&SUBSYS_40908086&REV_20` 的设备，停止正在接管它的实验程序。在“更新驱动程序 → 浏览我的电脑 → 让我从列表中选取 → 从磁盘安装”中选择移动盘上的 Intel 主包，选回 AX211。当前备份文件是 `D:\Nekodrop-AX211-Recovery-E7997C8C\2026-11-28\netwtw6e.inf_amd64_96d32eb1078116ad\Netwtw6e.INF`。盘符变化时按备份目录名寻找。Windows 提示重新启动时先保存工作。核对设备已启动、驱动提供者为 Intel、Wi-Fi 能连接原网络。系统无法启动时使用上面的安全模式或 WinRE 步骤。
 
-**签名检查**　在仓库根目录运行以下命令，可在原厂 Wi-Fi 在线时检查当前包。本地构建返回 `No signature found`。构建生成的 `build/kdriver-alive/nekodrop-mtl-alive.cab` 包含驱动、INF、CAT、固件、许可证和 PDB，可交由有资质的签名方处理。上次 UMDF 测试的本地证书不满足本阶段要求。[Microsoft 内核签名策略](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/kernel-mode-code-signing-policy--windows-vista-and-later-)
+目标是在这台 MA-B0 / GF-A0 上启动 API 89，取得第一条 ALIVE v6 和三个 SKU 字段后停机还卡。`driver/regproxy/build.ps1 -MeteorLakeRadio` 在 `build/mtl-umdf-radio/package` 生成测试包，使用项目现有的 `winawdl_regproxy.dll`，其 INF 原始名为 `nekodrop-mtl-radio.inf`。这与上次只采集两个寄存器的标识包用途不同。当前可在 Intel 在线时构建包和核对固件。用户态单次启动入口和本地自动还卡尚待接入，当前包只供准备。
 
-```powershell
-.\scripts\mtl-hardware-probe.ps1 -CheckFirmwareAlivePackage
-```
-
-**绑定前**　机主在场，打开离线说明，关闭正在写入的重要文件。核对 Intel 主包和两个扩展、备份及其清单，备好备用联网方式和 BitLocker 恢复密钥。首次固件启动可能造成断网、设备挂起、系统内存损坏或蓝屏。换回 Intel 只能恢复设备绑定。取得受信任包并批准本轮断网后，把 `$signed` 设为已签名包中含 INF 的目录，在本机管理员 PowerShell 执行。
-
-```powershell
-$intel = '.\build\mtl-recovery\2026-11-28\netwtw6e.inf_amd64_96d32eb1078116ad\Netwtw6e.INF'
-.\scripts\mtl-hardware-probe.ps1 -CheckFirmwareAlivePackage -ProbePackage $signed
-# Proceed only after the signed-package check succeeds.
-.\scripts\mtl-hardware-probe.ps1 -FirmwareAliveAndRestore -ProbePackage $signed -IntelBackupInf $intel
-```
-
-**采集与还卡**　脚本核对签名、固件、原厂 INF 和 Intel 网卡的 IPv4/DNS/HTTPS 基线，导出原厂主包，并在 `build/mtl-recovery/probe-*` 写入基线。启动请求返回后先保存 `alive.txt`，再还卡，并将绑定和联网结果写入 `restored.json`。蓝屏或断电时可能只有基线收据。
-
-**断网时**　保持本地窗口打开，脚本在请求失败时也会尝试还卡。若窗口终止或设备不能启动，按本文“能进入 Windows 但无线消失”一节，在设备管理器按硬件 ID 找到 AX211，用备份中的 `Netwtw6e.INF` 选回 Intel。需要移除诊断包时，先核实发布项的原始名为 **nekodrop-mtl-alive.inf**，提供者为 **nekodrop project**。Windows 提示重启时，保存文件后重启。启动循环按本文 WinRE 一节处理。还卡后核对 Intel 主包、两个扩展、WLAN 和互联网。
-
-**验收**　脚本仅接受 `ok=1 hwTouched=1 masterStopped=1`、ALIVE v6 长度 144、状态 `cafe`，以及与原始字节一致的非零 SKU。`hwTouched=1 masterStopped=0` 表示设备未确认总线主控已停止。驱动将公共缓冲区保留至 Windows 的 ReleaseHardware 回调。即使随后还卡成功，该轮固件验收仍记为失败。成功后可用保存的 SKU 匹配离线 PNVM。加载 PNVM 和启用射频属于后续窗口。[Microsoft ReleaseHardware 生命周期](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdfdevice/nc-wdfdevice-evt_wdf_device_release_hardware)
+1. **绑定前**核对离线恢复包、本轮诊断包和签名，重新验证 Intel 主包、扩展、WLAN 和联网基线。关闭正在写入的重要文件。将本轮诊断 INF 的原始名和证书指纹写入离线速查，上次只读实验的包名和指纹仅适用于上次实验。
+2. **装载前**按项目的 UMDF 流程核对包签名及目录成员。取得设备后重新读取 D0 标识，以本轮实测值选择固件，校验镜像 SHA-256。由服务使用的执行身份检查 AWE 锁页，并在向设备提交地址之前注册代理的进程退出停机操作。Windows 的 AWE 接口返回页帧号，锁页成功只能验证主机内存分配。还需在该 Dell 上验证设备能否访问这些缓冲区。[项目 DMA 分配器](iwxradio/src/dma.cpp) · [Windows AWE](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-allocateuserphysicalpages)
+3. **执行和失败处理**仅在有受信任的限范围启动入口、能独立停 DMA 和还卡时发起测试。读取 ALIVE 并校验版本、长度、状态和 SKU；超时、设备消失或状态异常即停止。确认设备已停止访问缓冲区后再释放内存。DMA 地址错误可能造成系统内存损坏或蓝屏，普通换回 Intel 驱动仅能恢复设备绑定。若停机未获确认，在本机按诊断包恢复步骤和系统重启提示处理，再复查 Intel 和联网。
+4. **成功验收**要求保留原始 ALIVE 记录、确认停机、恢复原厂主包与两个扩展、WLAN 重连并通过 DNS 和 HTTPS 检查。这一次只将 SKU 与离线 PNVM 作比对。加载 PNVM、启用射频及测试 AWDL 留到后续窗口。

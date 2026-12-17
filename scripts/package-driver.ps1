@@ -4,23 +4,37 @@
 [CmdletBinding(DefaultParameterSetName='Proxy')]
 param(
   [Parameter(Mandatory,ParameterSetName='Probe')][switch]$MeteorLakeProbe,
-  [Parameter(ParameterSetName='Probe')][ValidatePattern('^[a-fA-F0-9]{40}$')][string]$SignerThumbprint
+  [Parameter(Mandatory,ParameterSetName='Radio')][switch]$MeteorLakeRadio,
+  [Parameter(ParameterSetName='Probe')][Parameter(ParameterSetName='Radio')]
+  [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$SignerThumbprint
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\toolchain.ps1"
 . "$PSScriptRoot\driver-settings.ps1"
 
-& "$repoRoot\driver\regproxy\build.ps1" -MeteorLakeProbe:$MeteorLakeProbe | Out-Null
+$buildArgs = @{}
+if ($MeteorLakeProbe) { $buildArgs.MeteorLakeProbe = $true }
+if ($MeteorLakeRadio) { $buildArgs.MeteorLakeRadio = $true }
+& "$repoRoot\driver\regproxy\build.ps1" @buildArgs | Out-Null
 $tools = Initialize-Toolchain
 
-if ($MeteorLakeProbe) {
-  $build = "$repoRoot\build\mtl-umdf-probe"
+if ($MeteorLakeProbe -or $MeteorLakeRadio) {
+  if ($MeteorLakeRadio) {
+    $build = "$repoRoot\build\mtl-umdf-radio"
+    $infName = 'nekodrop-mtl-radio'
+    $dllName = 'winawdl_regproxy.dll'
+    $subject = 'CN=nekodrop Meteor Lake radio (local)'
+  } else {
+    $build = "$repoRoot\build\mtl-umdf-probe"
+    $infName = 'nekodrop-mtl-umdf'
+    $dllName = "$infName.dll"
+    $subject = 'CN=nekodrop Meteor Lake identification (local)'
+  }
   $package = Join-Path $build ('signed-' + [guid]::NewGuid())
   New-Item -ItemType Directory $package | Out-Null
-  $files = 'nekodrop-mtl-umdf.cat', 'nekodrop-mtl-umdf.dll', 'nekodrop-mtl-umdf.inf'
+  $files = "$infName.cat", $dllName, "$infName.inf"
   foreach ($file in $files) { Copy-Item -LiteralPath "$build\package\$file" $package }
-  $subject = 'CN=nekodrop Meteor Lake identification (local)'
-  $publicName = 'nekodrop-mtl-umdf.cer'
+  $publicName = "$infName.cer"
 } else {
   $package = $DriverSettings.PackageDir
   if (Test-Path $package) { Remove-Item $package -Recurse -Force }
@@ -42,12 +56,12 @@ $cert = $null
 if ($SignerThumbprint) {
   $cert = Get-Item -LiteralPath "Cert:\CurrentUser\My\$SignerThumbprint"
   if (!$cert.HasPrivateKey) { throw 'Selected signer has no private key' }
-} elseif (!$MeteorLakeProbe) {
+} elseif ($PSCmdlet.ParameterSetName -eq 'Proxy') {
   $cert = Get-ChildItem Cert:\CurrentUser\My |
           Where-Object { $_.Subject -eq $subject -and $_.HasPrivateKey } |
           Sort-Object NotAfter | Select-Object -Last 1
 }
-$oneUseSigner = $MeteorLakeProbe -and !$cert
+$oneUseSigner = ($MeteorLakeProbe -or $MeteorLakeRadio) -and !$cert
 if (-not $cert) {
   $cert = New-SelfSignedCertificate -Type CodeSigningCert `
             -Subject $subject `

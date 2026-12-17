@@ -134,11 +134,17 @@ MSVC 运行 `scripts/build-radio.ps1 -TestMeteorLake` 共 381 项通过，WiFiCx
 
 固定版 winawdl 和应用项目补丁的引擎各通过同一组 84 项测试。两个独立的 Windows 引擎进程在 IPv6 回环上取消了一次待确认请求，双方确认取消后接收目录为空。随后在同一会话中按 A→B、B→A、A→B 传输，每次包含一个 95 MiB 文件和一个空文件。三次接收的文件名、大小与 SHA-256 均通过校验。原生 AWDL 守护进程在独立的模拟无线电管道上发送动作帧、识别回放对端，脱敏模式隐藏了对端标识。AX211 与苹果设备之间的无线传输仍待实机验证。
 
+### 用户态代理准备
+
+`driver/regproxy/build.ps1 -MeteorLakeRadio` 使用发行版的代理源码、设备 ACL 和 UMDF 配置，在独立目录生成 INF、CAT、DLL。INF 只匹配 `PCI\VEN_8086&DEV_7E40&SUBSYS_40908086&REV_20`。InfVerif 返回有效，提示沿用的 Windows 系统反射器 WUDFRd 没有包内 CopyFiles 条目（2084）。Inf2Cat 成功生成目录文件。该包未经签名、暂存或绑定。
+
+用 MSVC 构建 `winawdl_radio` 后，在这台 Dell 的 Intel 驱动持卡时运行下列命令。程序从当前 PCI 实例读取已保存的 D0 记录，重新解码原始 CSR，在已核对 SHA-256 的目录中选到 `iwlwifi-ma-b0-gf-a0-89.ucode`。解析得到版本 `89.a67023b2.0`、13,944 字节 IML 和四个符合 MAC/RF 的 PNVM 段。缺少镜像、用 API 83 替代 API 89、截短 PNVM 均返回 1。检查后 `Get-NetAdapter` 显示 Intel 24.70.0.3，状态 Up。平台 SKU 和设备固件启动结果仍待实测。
+
+```powershell
+.\build\iwxradio\winawdl_radio.exe --identify-mtl --firmware .\third_party\linux-firmware-mtl
+```
+
 ### 后续实机验收顺序
-
-首次固件启动的 KMDF 诊断包已完成针对性构建。InfVerif 和 Inf2Cat 通过，展开本地送签 CAB 后逐一校验了包内五个驱动文件和配套 PDB。链接映射包含启动至 ALIVE、WDF DMA 分配和停机握手，未链接普通无线打开、加载 PNVM、初始化命令、监听、换信道或数据发送入口。身份探测包、普通 WiFiCx 和用户态无线进程分别通过构建。
-
-Windows PowerShell 验证了原始 ALIVE 字节与 SKU 一致、SKU 不一致、错误长度及停机未确认的模拟回执。针对本地 ALIVE 包的 `-CheckFirmwareAlivePackage` 在内核签名校验处终止，CAT 为 `NotSigned`。本轮 Windows 报告 Intel `Netwtw14 / oem399.inf`、PnP OK、链路 Up。实机 ALIVE、SKU、停机和本轮还卡仍待签名包测试。
 
 1. 本机已取得只读采样并还卡。新设备仍需核对恢复文件、包身份、PCI/subsystem 和独立的原始 CSR。A0、未知组合或全一读数在此停止。
 2. 单独批准上电/DMA 阶段，记录 IML、段数、环参数、ALIVE 版本/长度/status、SKU 匹配、PNVM 完成和超时；每次失败都验证还卡。在获得有效 SKU 之前不选 PNVM 块。

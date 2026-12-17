@@ -171,8 +171,3 @@ void NekoGlueSetDriverPath(PDRIVER_OBJECT driver) {
   }
   ExFreePool(full.Buffer);
 }
-
-void NekoGlueFreeDriverPath() {
-  if (g_firmware_dir.Buffer) ExFreePool(g_firmware_dir.Buffer);
-  g_firmware_dir = {};
-}
