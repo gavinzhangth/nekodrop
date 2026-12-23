@@ -3417,10 +3417,11 @@ bool IwxDevice::set_channel(uint8_t channel, unsigned width_mhz) {
      * bind and activate again (Linux iwl_mld_change_chanctx). */
     err = mld_link_modify(false, IWX_LINK_CONTEXT_MODIFY_ACTIVE);
     if (!err) err = phy_ctxt_cmd(IWX_FW_CTXT_ACTION_MODIFY);
-    if (!err && old_width != width_mhz) err = mld_link_modify(false, IWX_LINK_CONTEXT_MODIFY_RATES_INFO);
+    const bool refresh_rates = iwx_refresh_link_rates(_card.ma, old_width, width_mhz);
+    if (!err && refresh_rates) err = mld_link_modify(false, IWX_LINK_CONTEXT_MODIFY_RATES_INFO);
     if (!err) {
       err = mld_link_modify(true, IWX_LINK_CONTEXT_MODIFY_ACTIVE |
-                                      (old_width != width_mhz ? IWX_LINK_CONTEXT_MODIFY_RATES_INFO : 0));
+                                      (refresh_rates ? IWX_LINK_CONTEXT_MODIFY_RATES_INFO : 0));
       if (!err) _link_active = true;
     }
   } else {

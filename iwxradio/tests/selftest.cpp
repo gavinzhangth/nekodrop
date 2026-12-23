@@ -41,6 +41,19 @@ static int failures = 0;
   } while (0)
 
 int main(int argc, char **argv) {
+  static_assert(!iwx_refresh_link_rates(true, 80, 80));
+  static_assert(iwx_refresh_link_rates(true, 80, 20));
+  static_assert(iwx_refresh_link_rates(false, 80, 80));
+  constexpr unsigned follow_valid = IWX_NVM_CHANNEL_VALID;
+  constexpr unsigned follow_active = follow_valid | IWX_NVM_CHANNEL_ACTIVE;
+  static_assert(iwx_ma_follow_allowed(follow_active, 80, 80, 0, 1));
+  static_assert(!iwx_ma_follow_allowed(follow_valid, 80, 80, 0, 1));
+  static_assert(iwx_ma_follow_allowed(follow_valid, 80, 80, 1, 6000000));
+  static_assert(!iwx_ma_follow_allowed(follow_valid, 80, 80, 1, 6000001));
+  static_assert(!iwx_ma_follow_allowed(follow_active, 80, 40, 1, 2));
+  static_assert(!iwx_ma_follow_allowed(0, 20, 20, 1, 2));
+  static_assert(!iwx_ma_follow_allowed(follow_active | IWX_NVM_CHANNEL_DFS, 80, 80, 1, 2));
+  static_assert(!iwx_ma_follow_allowed(follow_active | IWX_NVM_CHANNEL_RADAR, 80, 80, 1, 2));
   static_assert(iwx_primary80_position(140) == IWX_PHY_VHT_CTRL_POS_1_ABOVE);
   static_assert(iwx_primary80_position(136) == IWX_PHY_VHT_CTRL_POS_1_BELOW);
   static_assert(iwx_primary80_position(144) == IWX_PHY_VHT_CTRL_POS_2_ABOVE);

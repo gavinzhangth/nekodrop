@@ -46,6 +46,7 @@
 #include "sta_yield.h"
 #include "awdl_schedule.h"
 #include "iwx.h"
+#include "iwx_channel.h"
 #include "wifi_scan_policy.h"
 #include "wifi_sta.h"
 #include "pipe_server.h"
@@ -574,6 +575,7 @@ int main(int argc, char **argv) {
     struct Follow {
       using Clock = awdl::PeerTxWindow::Clock;
       uint8_t base_ch = 0;
+      std::array<uint64_t, 256> heard_us{};
       uint8_t alt_ch = 0;
       uint8_t away[16] = {};
       std::array<uint8_t, 6> active_peer{};
@@ -800,6 +802,7 @@ int main(int argc, char **argv) {
         note_peer(f.data + 10, now_us());
       if (f.len >= 2 && (f.data[0] & 0x0c) == 0x08) rx_data++;
       if (f.len >= 36 && (f.data[0] == 0x80 || f.data[0] == 0x50)) { /* beacon, probe response */
+        if (ma && f.channel < follow.heard_us.size()) follow.heard_us[f.channel] = now_us();
         char key[18];
         std::snprintf(key, sizeof(key), "%02x:%02x:%02x:%02x:%02x:%02x", f.data[16], f.data[17], f.data[18],
                       f.data[19], f.data[20], f.data[21]);
@@ -2075,7 +2078,9 @@ int main(int argc, char **argv) {
             if (w.valid(now_tp)) {
               uint8_t cand_away[16] = {};
               const uint8_t alt = w.secondary_5g_channel(follow.base_ch, cand_away);
-              if (alt != 0) {
+              const unsigned width = alt == 165 ? 20u : opt.width;
+              if (alt && iwx_ma_follow_allowed(chan_flags(alt), width, dev.reg_max_width(alt),
+                                               follow.heard_us[alt], t_now)) {
                 chosen_alt = alt;
                 active_w = w;
                 std::memcpy(away, cand_away, 16);
