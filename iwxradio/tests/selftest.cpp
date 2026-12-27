@@ -22,6 +22,7 @@
 #include "awdl_policy.h"
 #include "coex_plan.h"
 #include "sta_yield.h"
+#include "../src/ma_yield.h"
 #include "../src/iwx_input.h"
 #include "crypto.h"
 #include "rx_reorder.h"
@@ -1135,6 +1136,25 @@ int main(int argc, char **argv) {
       CHECK(!y.paused, "station stays on the air for AWDL discovery's trickle (3 frames/s)");
       for (int i = 0; i < 10 && !y.paused; i++, t += 100000) a = y.tick(t, n += 5, true);
       CHECK(y.paused && a == Action::Pause && y.why == sta_yield::Why::Busy, "an AWDL transfer pauses the station");
+      {
+        using ma_yield::cancel_pending;
+        const uint64_t due = t + 30000;
+        CHECK(!cancel_pending(true, false, true, true, due - 1, due, 49), "Ma lets the STA queue drain");
+        CHECK(!cancel_pending(true, false, true, true, due, due, 0), "Ma pauses once STA drains");
+        CHECK(!cancel_pending(true, false, true, true, due, 0, 23), "Ma leaves an applied pause alone");
+        CHECK(!cancel_pending(false, false, true, true, due, due, 49), "other cards keep their pause policy");
+        CHECK(!cancel_pending(true, true, true, true, due, due, 49), "explicit hold keeps its pause");
+        CHECK(!cancel_pending(true, false, false, true, due, due, 49), "leave STA recovery alone");
+        CHECK(!cancel_pending(true, false, true, false, due, due, 49), "ignore a resumed controller");
+        CHECK(cancel_pending(true, false, true, true, due, due, 23) &&
+              cancel_pending(true, false, true, true, due + 1, due, 49), "withdraw a busy Ma pause");
+        auto retry = y;
+        retry.min_back_us = 250000;
+        retry.resumed(due);
+        CHECK(!retry.paused && retry.tick(due + 249999, n + 20, true) == Action::None,
+              "Ma waits before retrying a cancelled pause");
+        CHECK(retry.tick(due + 300000, n + 40, true) == Action::Pause, "Ma retries while AWDL stays busy");
+      }
       sta_yield::Controller z = y;
       CHECK(z.tick(t, n + 50, false) == Action::Resume, "station down or on AWDL's channel ends the pause");
       for (int i = 0; i < 5; i++, t += 100000) a = y.tick(t, n += 5, true);

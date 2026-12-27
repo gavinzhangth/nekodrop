@@ -43,6 +43,7 @@
 #include "coex_plan.h"
 #include "sta_yield.h"
 #include "iwx_input.h"
+#include "ma_yield.h"
 #include "awdl_schedule.h"
 #include "iwx.h"
 #include "wifi_scan_policy.h"
@@ -761,6 +762,9 @@ int main(int argc, char **argv) {
     /* Ma shares the MLD PM yield of the FM/Sc radios: its station must not walk
      * off the AWDL channel during a transfer (Concurrent mode drops to KB/s). */
     const bool pm_yield = late_card || ma;
+    bool ma_gf = false;
+    if constexpr (std::is_same_v<Dev, IwxDevice>)
+      ma_gf = ma && dev.card().firmware == "iwlwifi-ma-b0-gf-a0-89.ucode";
     const bool yield_capable = ax203 || pm_yield;
     bool vht_1ss = false, wh = false, be201_interactive = false, be200_shared = false;
     if constexpr (std::is_same_v<Dev, IwxDevice>) {
@@ -2431,7 +2435,24 @@ int main(int argc, char **argv) {
         want_country.clear();
       }
       if (sta) {
-        sta->tick(now_us());
+        const uint64_t tick_at = now_us();
+        if constexpr (std::is_same_v<Dev, IwxDevice>) {
+          /* On Ma/GF we observed TX completions stop on both links when the
+           * station enters power save with AP traffic still outstanding.
+           * Withdraw the request before tick commits it. Normal resume
+           * sends PM=0, drains host TX and preserves the retry interval. */
+          if (ma_yield::cancel_pending(ma_gf, opt.sta_yield_hold, sta->state() == WifiStation::State::Running,
+                                      yield.paused, tick_at, sta->pending_yield_deadline(),
+                                      dev.sta_ring_queued() + dev.sta_tx_agg_queued())) {
+            sta->set_yield(false);
+            yield.resumed(tick_at);
+            if (yield_announced) {
+              yield_announced = false;
+              log_line("event: wifi-yield off");
+            }
+          }
+        }
+        sta->tick(tick_at);
         /* Against the last state published, not the one before tick(): a
          * deauthentication or rejoin changes it while frames are handled
          * (Codex review #14). */

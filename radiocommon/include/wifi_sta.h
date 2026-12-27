@@ -176,6 +176,7 @@ public:
    * Windows' frames are dropped meanwhile. False if the backend cannot. */
   bool set_yield(bool on);
   bool yielded() const { return _yield; }
+  uint64_t pending_yield_deadline() const { return _yield && !_yield_paused ? _yield_at : 0; }
   uint64_t yield_dropped() const { return _yield_dropped; }
   uint64_t yield_buffered() const { return _yield_buffered; }
   /* Leaves and joins again in 5 s (the radio's stall watchdog). */
