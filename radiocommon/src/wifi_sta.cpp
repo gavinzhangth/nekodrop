@@ -2292,7 +2292,7 @@ void WifiStation::handle_eapol(const uint8_t *body, size_t len, bool encrypted) 
 
 /* --------------------------------------------------------------- timers */
 
-void WifiStation::tick(uint64_t now_us) {
+void WifiStation::tick(uint64_t now_us, bool host_only) {
   _now = now_us;
   /* First tick after start() before _now was populated: anchor _state_since so
    * Listening genuinely waits for a beacon instead of timing out immediately. */
@@ -2322,7 +2322,7 @@ void WifiStation::tick(uint64_t now_us) {
       }
     }
   }
-  if (_yield && !_yield_paused && _yield_at && now_us >= _yield_at) {
+  if (!host_only && _yield && !_yield_paused && _yield_at && now_us >= _yield_at) {
     _yield_at = 0;
     if (_state == State::Running && _dev.sta_pause(true)) {
       _yield_paused = true;

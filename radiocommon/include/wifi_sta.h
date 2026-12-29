@@ -127,7 +127,9 @@ public:
   bool tx_ba_active() const { return _tx_ba_state == TxBaState::Active; }
   bool tx_ba_firmware() const { return _tx_ba_state == TxBaState::Firmware; }
   /* Timers: call every few milliseconds from the device thread. */
-  void tick(uint64_t now_us);
+  /* host_only keeps buffering TAP frames during a pending pause but leaves the
+   * firmware running to complete in-flight TX. All other timers still run. */
+  void tick(uint64_t now_us, bool host_only = false);
   void stop();
 
   State state() const { return _state; }
@@ -173,7 +175,7 @@ public:
   /* Off the AP's channel while AWDL carries a transfer (sta_yield.h): a null
    * frame with the power-management bit asks the AP to buffer, then the
    * backend pauses the link; false brings it back and clears the bit.
-   * Windows' frames are dropped meanwhile. False if the backend cannot. */
+   * Windows frames wait in the bounded host queue. False if the backend cannot. */
   bool set_yield(bool on);
   bool yielded() const { return _yield; }
   uint64_t pending_yield_deadline() const { return _yield && !_yield_paused ? _yield_at : 0; }
@@ -185,6 +187,7 @@ public:
   }
 
 private:
+  friend struct MaYieldTest;
   void send_probe();
   void send_auth();
   void send_assoc();

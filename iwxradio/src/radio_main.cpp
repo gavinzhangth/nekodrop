@@ -765,6 +765,7 @@ int main(int argc, char **argv) {
     bool ma_gf = false;
     if constexpr (std::is_same_v<Dev, IwxDevice>)
       ma_gf = ma && dev.card().firmware == "iwlwifi-ma-b0-gf-a0-89.ucode";
+    const bool guard_ma = ma_yield::enabled(ma_gf, opt.sta_yield, opt.sta_yield_hold);
     const bool yield_capable = ax203 || pm_yield;
     bool vht_1ss = false, wh = false, be201_interactive = false, be200_shared = false;
     if constexpr (std::is_same_v<Dev, IwxDevice>) {
@@ -1098,6 +1099,8 @@ int main(int argc, char **argv) {
     std::thread tap_thread;
     std::atomic<uint64_t> tap_reads{0}, tap_inbox_full{0};
     std::atomic<size_t> inbox_high{0};
+    std::atomic<uint64_t> tap_limit{ma_yield::tap_limit(0, 0)};
+    uint64_t tap_consumed = 0;
     if (sta) {
       std::string err;
       if (!sta->start(sta_cfg, err)) {
@@ -1114,17 +1117,27 @@ int main(int argc, char **argv) {
         tap_thread = std::thread([&] {
           std::vector<uint8_t> eth;
           eth.reserve(2048);
+          uint64_t submitted = 0;
           while (!stopping()) {
+            if (guard_ma && submitted >= tap_limit.load(std::memory_order_relaxed)) {
+              Sleep(1);
+              continue;
+            }
             if (!sta->tap().read(eth, 200)) {
               Sleep(50);
               continue;
             }
             if (eth.empty()) continue;
             tap_reads++;
-            const size_t depth = inbox.size();
+            size_t depth = inbox.size();
+            while (guard_ma && depth >= 4096 && !stopping()) {
+              Sleep(1);
+              depth = inbox.size();
+            }
             if (depth > inbox_high) inbox_high = depth;
             if (depth < 4096) {
               inbox.push({kStaEthernet, std::move(eth)});
+              if (guard_ma) ++submitted;
               eth = std::vector<uint8_t>();
               eth.reserve(2048);
             } else {
@@ -1374,8 +1387,8 @@ int main(int argc, char **argv) {
        * inside the 25 s AP keepalive) + 250 ms Wi-Fi drain windows so iPhone
        * TCP cwnd does not collapse on every visit while Wi-Fi stays alive. */
       yield.max_pause_us = 10000000;
-      yield.visit_us = 250000;
-      yield.min_back_us = 250000;
+      yield.visit_us = ma_yield::kVisitUS;
+      yield.min_back_us = ma_yield::kVisitUS;
       yield.idle_us = 2000000;
     } else if (wh) {
       /* BE211 hands the one radio to AWDL by itself, so the duty cycle decides
@@ -1411,6 +1424,14 @@ int main(int argc, char **argv) {
      * "back on channel 36 (AWDL idle)" after 6 asks, then 15 unanswered asks).
      * Hold the pause while negotiating so the peer hears the ADDBA request. */
     const uint64_t yield_idle_base = yield.idle_us, yield_max_base = yield.max_pause_us;
+    const auto host_only_turn = [&](uint64_t now) {
+      if constexpr (std::is_same_v<Dev, IwxDevice>) {
+        return guard_ma && sta && yield.paused && sta->state() == WifiStation::State::Running &&
+               ma_yield::host_only(now, sta->pending_yield_deadline(),
+                                   dev.sta_ring_queued(), dev.sta_tx_agg_queued());
+      }
+      return false;
+    };
     bool yield_ba_hold_logged = false;
     if (sta && yield_capable)
       log_line(!opt.sta_yield        ? "station pause for AWDL transfers: off"
@@ -1645,6 +1666,7 @@ int main(int argc, char **argv) {
           if (sta) {
             const auto before = sta->tx_offered_bytes();
             sta->on_ethernet(req.payload.data(), req.payload.size());
+            if (guard_ma) ++tap_consumed;
             if (be201_interactive && sta->tx_offered_bytes() != before &&
                 iwx_input::small_data(req.payload.data(), req.payload.size()))
               ++input_frames;
@@ -2249,6 +2271,9 @@ int main(int argc, char **argv) {
           yield.max_pause_us = hold_for_ba ? 15000000ull
                              : ap_busy     ? busy_pause
                                            : yield_max_base;
+          /* A busy Ma ring gets a bounded host-only turn. Leave the
+           * controller in charge of visiting the AP and resuming TX. */
+          if (host_only_turn(t)) yield.max_pause_us = ma_yield::kVisitUS;
           if (ap_share || be201_interactive) {
             yield.visit_us = ap_busy ? sta_yield::kApBusyVisitUS : 500000ull;
             yield.min_back_us = ap_busy ? sta_yield::kApBusyVisitUS : 500000ull;
@@ -2436,23 +2461,11 @@ int main(int argc, char **argv) {
       }
       if (sta) {
         const uint64_t tick_at = now_us();
-        if constexpr (std::is_same_v<Dev, IwxDevice>) {
-          /* On Ma/GF we observed TX completions stop on both links when the
-           * station enters power save with AP traffic still outstanding.
-           * Withdraw the request before tick commits it. Normal resume
-           * sends PM=0, drains host TX and preserves the retry interval. */
-          if (ma_yield::cancel_pending(ma_gf, opt.sta_yield_hold, sta->state() == WifiStation::State::Running,
-                                      yield.paused, tick_at, sta->pending_yield_deadline(),
-                                      dev.sta_ring_queued() + dev.sta_tx_agg_queued())) {
-            sta->set_yield(false);
-            yield.resumed(tick_at);
-            if (yield_announced) {
-              yield_announced = false;
-              log_line("event: wifi-yield off");
-            }
-          }
-        }
-        sta->tick(tick_at);
+        /* Keep the PM=1 request and the AWDL pump running. Commit firmware
+         * power save on the first tick with both STA rings drained. */
+        sta->tick(tick_at, host_only_turn(tick_at));
+        if (guard_ma)
+          tap_limit.store(ma_yield::tap_limit(tap_consumed, sta->tx_wait_queued()), std::memory_order_relaxed);
         /* Against the last state published, not the one before tick(): a
          * deauthentication or rejoin changes it while frames are handled
          * (Codex review #14). */
