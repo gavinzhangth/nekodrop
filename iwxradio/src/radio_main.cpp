@@ -1427,8 +1427,17 @@ int main(int argc, char **argv) {
     const auto host_only_turn = [&](uint64_t now) {
       if constexpr (std::is_same_v<Dev, IwxDevice>) {
         return guard_ma && sta && yield.paused && sta->state() == WifiStation::State::Running &&
-               ma_yield::host_only(now, sta->pending_yield_deadline(),
+               ma_yield::host_only(now, sta->pending_yield_deadline(), sta->yield_pm_sent(),
                                    dev.sta_ring_queued(), dev.sta_tx_agg_queued());
+      }
+      return false;
+    };
+    const auto ma_bounded_turn = [&](uint64_t now) {
+      if constexpr (std::is_same_v<Dev, IwxDevice>) {
+        return guard_ma && sta && yield.paused && sta->state() == WifiStation::State::Running &&
+               sta->yielded() && !sta->yield_paused() &&
+               ma_yield::bounded_turn(now, sta->pending_yield_deadline(), sta->yield_pm_sent(),
+                                      dev.sta_ring_queued(), dev.sta_tx_agg_queued());
       }
       return false;
     };
@@ -2271,9 +2280,9 @@ int main(int argc, char **argv) {
           yield.max_pause_us = hold_for_ba ? 15000000ull
                              : ap_busy     ? busy_pause
                                            : yield_max_base;
-          /* A busy Ma ring gets a bounded host-only turn. Leave the
-           * controller in charge of visiting the AP and resuming TX. */
-          if (host_only_turn(t)) yield.max_pause_us = ma_yield::kVisitUS;
+          /* A busy Ma ring (or unaccepted PM=1 null) gets a bounded host-only turn.
+           * Leave the controller in charge of visiting the AP and resuming TX. */
+          if (ma_bounded_turn(t)) yield.max_pause_us = ma_yield::kVisitUS;
           if (ap_share || be201_interactive) {
             yield.visit_us = ap_busy ? sta_yield::kApBusyVisitUS : 500000ull;
             yield.min_back_us = ap_busy ? sta_yield::kApBusyVisitUS : 500000ull;
@@ -2285,7 +2294,10 @@ int main(int argc, char **argv) {
             yield_ba_hold_logged = false;
           }
           sta_yield::Action a = yield.tick(t, awdl_unicast_data, eligible);
-          if (a == sta_yield::Action::Pause && !sta->set_yield(true)) {
+          bool defer_pm = false;
+          if constexpr (std::is_same_v<Dev, IwxDevice>)
+            defer_pm = guard_ma && (dev.sta_ring_queued() || dev.sta_tx_agg_queued());
+          if (a == sta_yield::Action::Pause && !sta->set_yield(true, defer_pm)) {
             yield.refused(t);
             a = sta_yield::Action::None;
           } else if (a == sta_yield::Action::Resume) {

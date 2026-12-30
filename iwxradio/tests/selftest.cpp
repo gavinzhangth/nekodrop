@@ -1139,13 +1139,18 @@ int main(int argc, char **argv) {
       {
         CHECK(ma_yield::enabled(true, true, false) && !ma_yield::enabled(true, false, false),
               "Ma guard follows automatic STA yield");
-        CHECK(!ma_yield::host_only(29, 30, 49, 0) && !ma_yield::host_only(31, 0, 49, 0) &&
-                  ma_yield::host_only(30, 30, 0, 1), "Ma respects the deadline and both STA rings");
-        CHECK(MaYieldTest{}.run(1000, true, false), "busy Ma grants an AWDL turn and preserves queued STA frames");
-        CHECK(MaYieldTest{}.run(110, true, false), "Ma enters power save as soon as STA drains during the turn");
-        CHECK(MaYieldTest{}.run(29, true, false), "Ma keeps the original deadline when STA drains early");
-        CHECK(MaYieldTest{}.run(1000, true, true), "forced hold bypasses Ma drain policy");
-        CHECK(MaYieldTest{}.run(1000, false, false), "other cards keep their firmware pause deadline");
+        CHECK(ma_yield::host_only(1, 0, false, 0, 1) && !ma_yield::host_only(1, 0, false, 0, 0) &&
+                  !ma_yield::host_only(29, 30, true, 49, 0) && !ma_yield::host_only(31, 0, true, 49, 0) &&
+                  ma_yield::host_only(30, 30, true, 0, 1) && ma_yield::bounded_turn(1, 0, false, 0, 0),
+              "Ma respects PM=1 ordering, the deadline, and both STA rings");
+        CHECK(MaYieldTest{}.run(1000, 0, true, false), "busy Ma grants an AWDL turn and preserves queued STA frames");
+        CHECK(MaYieldTest{}.run(110, 0, true, false), "Ma sends final PM=1 and pauses once STA drains mid-turn");
+        CHECK(MaYieldTest{}.run(0, 29, true, false), "Ma waits for late PM=0 aggregates before sending final PM=1");
+        CHECK(MaYieldTest{}.run(0, 0, true, false), "idle Ma keeps the 30 ms firmware pause deadline");
+        CHECK(MaYieldTest{}.run(0, 0, true, false, 3), "Ma retries rejected PM=1 enqueue before firmware pause");
+        CHECK(MaYieldTest{}.run(0, 0, true, false, 1000), "persistently rejected PM=1 safely ends without pausing");
+        CHECK(MaYieldTest{}.run(1000, 0, true, true), "forced hold bypasses Ma drain policy");
+        CHECK(MaYieldTest{}.run(1000, 0, false, false), "other cards keep their firmware pause deadline");
       }
       sta_yield::Controller z = y;
       CHECK(z.tick(t, n + 50, false) == Action::Resume, "station down or on AWDL's channel ends the pause");
