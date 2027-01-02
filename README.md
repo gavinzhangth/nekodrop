@@ -377,6 +377,8 @@ nekodrop builds on the work of these open-source projects.
 
 [What each one is used for, with licenses](docs/CREDITS.md#where-the-code-comes-from)
 
+Works well with [OmniGet](https://github.com/tonhowtf/omniget): a free, open-source desktop downloader for Windows, macOS and Linux. [More programs](docs/wiki/Works-Well-With-en.md).
+
 ## Star History
 
 <a href="https://star-history.com/#zheznanohana/nekodrop&Date">

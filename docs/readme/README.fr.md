@@ -304,6 +304,8 @@ nekodrop s’appuie sur ces projets open source.
 
 [Rôle et licence de chaque projet](../CREDITS.md#where-the-code-comes-from)
 
+Fonctionne bien avec [OmniGet](https://github.com/tonhowtf/omniget) : un gestionnaire de téléchargements libre et gratuit pour Windows, macOS et Linux. [Autres programmes](../wiki/Works-Well-With-en.md).
+
 ## Historique des étoiles
 
 <a href="https://star-history.com/#zheznanohana/nekodrop&Date">

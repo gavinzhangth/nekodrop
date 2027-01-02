@@ -16,6 +16,7 @@
 - [反馈问题与诊断报告](Diagnostics-and-Feedback)
 - [卸载与恢复 Windows Wi-Fi](Uninstall-and-Restore-Wi-Fi)
 - [更新与发布通道](Release-Channels)
+- [搭配使用的程序](Works-Well-With)
 
 ### English
 
@@ -34,6 +35,7 @@
 - [Diagnostics and feedback](Diagnostics-and-Feedback-en)
 - [Uninstall and restore Windows Wi-Fi](Uninstall-and-Restore-Wi-Fi-en)
 - [Updates and release channels](Release-Channels-en)
+- [Works well with](Works-Well-With-en)
 
 ---
 

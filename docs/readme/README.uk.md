@@ -304,6 +304,8 @@ nekodrop спирається на ці проєкти з відкритим к�
 
 [Призначення та ліцензія кожного проєкту](../CREDITS.md#where-the-code-comes-from)
 
+Добре поєднується з [OmniGet](https://github.com/tonhowtf/omniget): безкоштовним завантажувачем із відкритим кодом для Windows, macOS і Linux. [Інші програми](../wiki/Works-Well-With-en.md).
+
 ## Історія зірок
 
 <a href="https://star-history.com/#zheznanohana/nekodrop&Date">

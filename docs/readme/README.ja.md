@@ -304,6 +304,8 @@ nekodrop は次のオープンソースプロジェクトの上に成り立っ�
 
 [各プロジェクトの用途とライセンス](../CREDITS.md#where-the-code-comes-from)
 
+一緒に使うと便利：[OmniGet](https://github.com/tonhowtf/omniget) — Windows、macOS、Linux 向けの無料・オープンソースなデスクトップダウンローダー。[その他のプログラム](../wiki/Works-Well-With-en.md)。
+
 ## Star 推移
 
 <a href="https://star-history.com/#zheznanohana/nekodrop&Date">

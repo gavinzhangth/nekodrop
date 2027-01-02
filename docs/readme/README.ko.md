@@ -304,6 +304,8 @@ nekodrop은 다음 오픈 소스 프로젝트를 바탕으로 만들어졌습니
 
 [프로젝트별 용도와 라이선스](../CREDITS.md#where-the-code-comes-from)
 
+함께 쓰면 좋은 프로그램: [OmniGet](https://github.com/tonhowtf/omniget) — Windows, macOS, Linux용 무료 오픈 소스 데스크톱 다운로더. [더 많은 프로그램](../wiki/Works-Well-With-en.md).
+
 ## Star 추이
 
 <a href="https://star-history.com/#zheznanohana/nekodrop&Date">

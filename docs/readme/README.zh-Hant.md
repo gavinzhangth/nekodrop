@@ -307,6 +307,8 @@ nekodrop 建立在這些開源專案的基礎上，感謝它們的作者。
 
 [每個專案的具體用途和授權條款](../CREDITS.zh-CN.md#代码来源)
 
+搭配使用：[OmniGet](https://github.com/tonhowtf/omniget) — 免費開源的桌面下載器，支援 Windows、macOS 與 Linux。[更多程式](../wiki/Works-Well-With.md)。
+
 ## Star 趨勢
 
 <a href="https://star-history.com/#zheznanohana/nekodrop&Date">
